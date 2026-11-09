@@ -41,9 +41,24 @@ A modern, multi-tenant Fax over IP server using FreeSWITCH and SpanDSP. Unlike l
   (mod_spandsp)  mod_spandsp
 ```
 
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full design and [gofaxserver.excalidraw](gofaxserver.excalidraw) for a visual diagram.
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the core design.
 
 > **Fax Portal:** a separate multi-tenant web UI (`portal/`, own binary + DB) that lets end users send faxes, track jobs with instant pushed status updates, and receive inbound faxes into an encrypted-at-rest inbox — see [docs/PORTAL.md](docs/PORTAL.md). A Caddy reverse proxy (part of the main compose stack) fronts the portal **and** the gofaxserver API on one address — plain HTTP by default, automatic HTTPS when you set a DNS name in the `Caddyfile`; existing direct API clients keep working unchanged, through the proxy or direct `:8080`.
+
+### Documentation map
+
+- [docs/INSTALLATION.md](docs/INSTALLATION.md) — Deployment, dependencies, ports, TLS, and verification
+- [docs/PORTAL_USAGE.md](docs/PORTAL_USAGE.md) — Task-oriented organization, user, number, and daily portal usage guide
+- [docs/DIRECT_TENANTS.md](docs/DIRECT_TENANTS.md) — UI-first direct-integration tenant, API user, gateway, and endpoint guide
+- [docs/SETUP.md](docs/SETUP.md) — Manual/API-based direct-integration tenant onboarding
+- [docs/PORTAL.md](docs/PORTAL.md) — Portal architecture, organizations, accounts, 2FA, backend integration, and operations
+- [docs/PORTAL_API_REFERENCE.md](docs/PORTAL_API_REFERENCE.md) — Complete portal browser and callback API
+- [docs/API_REFERENCE.md](docs/API_REFERENCE.md) — Core gofaxserver HTTP API
+- [docs/TENANTS.md](docs/TENANTS.md) — Tenants, numbers, endpoints, routing, and notifications
+- [docs/GATEWAYS.md](docs/GATEWAYS.md) — FreeSWITCH gateways and provisioning
+- [docs/SECURITY.md](docs/SECURITY.md) — SIP brute-force sentry
+- [BACKUP.md](BACKUP.md) — Backup and restore, including portal encryption-key coupling
+- [sms/docs/ARCHITECTURE.md](sms/docs/ARCHITECTURE.md) — **Design only:** possible future SMS adaptation; not an implemented SMS feature
 
 ### Core Components
 

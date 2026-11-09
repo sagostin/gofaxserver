@@ -384,3 +384,4 @@ func (q *Queue) processNotifyDestinations(f *FaxJob) ([]NotifyDestination, error
 - [API_REFERENCE.md](API_REFERENCE.md) — Full API documentation
 - [GATEWAYS.md](GATEWAYS.md) — FreeSWITCH gateway configuration
 - [PORTAL.md](PORTAL.md) — Web portal (uses notify strings for user receipts)
+- [PORTAL_API_REFERENCE.md](PORTAL_API_REFERENCE.md) — Portal API and gofaxserver callback contracts

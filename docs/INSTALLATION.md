@@ -48,7 +48,7 @@ reach each other on localhost with zero configuration changes, and SIP/RTP
 bind directly on the host (no NAT/port-range mapping pain for RTP media).
 
 The portal is deployed the same way on top of either path
-([step 4](#4-portal--tls-optional)).
+([step 4](#4-portal--reverse-proxy-optional-recommended)).
 
 ## Requirements
 
@@ -347,8 +347,11 @@ make portal-up                                      # portal db (:5433) + portal
 >      -c "GRANT ALL ON SCHEMA public TO gofaxportal;" gofaxportal
 > ```
 
-First login: sign in with the bootstrap admin and immediately reset its
-password (**Admin → Users → Reset PW**).
+First login: sign in with the bootstrap admin and immediately rotate its
+password through `POST /portal/api/admin/users/{id}/password`. The current SPA
+has no global-admin password screen. Use the admin `id` and `csrf_token`
+returned by login; the full curl runbook is in
+[PORTAL.md](PORTAL.md#bootstrap-and-global-admin-password-rotation).
 
 ### Reverse proxy & TLS (Caddy, recommended)
 
@@ -392,9 +395,15 @@ pre-shared key — add to gofaxserver's `config.json`:
 ```
 
 `portal.api_key` must match the portal's `PORTAL_INBOUND_API_KEY` (both may
-be left empty on loopback-only installs). Numbers added in the portal with
-the **Inbox** toggle on (the default) then get received faxes delivered into
-the portal, stored AES-256-GCM encrypted at rest — see
+be left empty on loopback-only installs). **Compose pass-through caveat:** the
+checked-in `portal/docker-compose.yml` does not currently inject
+`PORTAL_INBOUND_API_KEY` into the portal container. When setting a nonempty
+key, mount `portal/config.json` with `inbound_api_key` as described in
+[PORTAL.md](PORTAL.md#how-config-reaches-the-container), or explicitly add the
+variable through a Compose override; merely writing it in `portal/.env` is not
+sufficient. Numbers added in the portal with the **Inbox** toggle on (the
+default) then get received faxes delivered into the portal, stored
+AES-256-GCM encrypted at rest — see
 [PORTAL.md](PORTAL.md#receiving-faxes-inbound). The same `portal` block also
 enables the outbound status push: gofaxserver POSTs final job outcomes to the
 portal the moment a fax completes instead of waiting for its poller — see
@@ -545,10 +554,16 @@ Run these once after either path (substitute `docker exec freeswitch …` for
 
 ## Where to go next (usage)
 
-- **[SETUP.md](SETUP.md)** — tenant onboarding: customers, gateways,
+- **[SETUP.md](SETUP.md)** — manual/API tenant onboarding: customers, gateways,
   endpoints, numbers, priorities, test-fax procedure
-- **[PORTAL.md](PORTAL.md)** — portal concepts, receipts, reconciliation,
-  gateway/template/dialplan management
+- **[DIRECT_TENANTS.md](DIRECT_TENANTS.md)** — UI-first direct tenant, API
+  credential, gateway, and endpoint onboarding
+- **[PORTAL_USAGE.md](PORTAL_USAGE.md)** — organization, user, number, and
+  daily portal usage
+- **[PORTAL.md](PORTAL.md)** — portal concepts, accounts, receipts,
+  reconciliation, gateway/template/dialplan management
+- **[PORTAL_API_REFERENCE.md](PORTAL_API_REFERENCE.md)** — complete portal
+  browser and callback API
 - **[GATEWAYS.md](GATEWAYS.md)** — FreeSWITCH gateway parameters and
   API-driven provisioning details
 - **[API_REFERENCE.md](API_REFERENCE.md)** — REST API
@@ -558,8 +573,11 @@ Run these once after either path (substitute `docker exec freeswitch …` for
 
 ## Related Documentation
 
-- [SETUP.md](SETUP.md) — Tenant onboarding runbook
+- [SETUP.md](SETUP.md) — Manual/API tenant onboarding runbook
+- [DIRECT_TENANTS.md](DIRECT_TENANTS.md) — UI-first direct-integration tenant guide
+- [PORTAL_USAGE.md](PORTAL_USAGE.md) — Organization and org-user usage guide
 - [PORTAL.md](PORTAL.md) — Fax portal deployment & operation
+- [PORTAL_API_REFERENCE.md](PORTAL_API_REFERENCE.md) — Portal browser & callback API
 - [GATEWAYS.md](GATEWAYS.md) — Gateway configuration & provisioning
 - [TENANTS.md](TENANTS.md) — Tenant modes and endpoint configuration
 - [API_REFERENCE.md](API_REFERENCE.md) — gofaxserver REST API

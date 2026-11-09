@@ -12,7 +12,7 @@ Complete reference for the gofaxserver REST API. All routes are registered in `g
 
 `/tenant/user/authenticate` has no middleware — the handler reads and validates the `Authorization` header itself.
 
-`/fax/*` endpoints use the `basicTenantUserAuthMiddleware`, which decrypts the supplied password with `psk` from the config and compares to the stored `tenant_users.password`. On success it stores `tenantID` and `userID` in the Iris context for downstream handlers.
+`/fax/*` endpoints use the `basicTenantUserAuthMiddleware`, which decrypts the **stored** `tenant_users.password` with `psk` from the config and compares it with the supplied plaintext password. On success it stores `tenantID` and `userID` in the Iris context for downstream handlers. The `tenant_users.api_key` field is not an alternative `/fax/*` authentication mechanism.
 
 `/health` is unauthenticated and returns 200.
 
@@ -81,6 +81,63 @@ GET /admin/faxes
 ```
 
 Phases: `ROUTED`, `ATTEMPTING`, `RECEIVING`, `BRIDGING`, `SENDING`, `WAITING`, `DONE`.
+
+---
+
+### List Fax Results
+
+```
+GET /admin/fax-results
+```
+
+Lists persisted `fax_job_results` across all tenants, grouped by `job_uuid` and
+paginated by job rather than by individual leg. Used by the portal for the
+all-jobs view and inbound attempt metadata.
+
+| Query parameter | Meaning |
+|---|---|
+| `tenant_id` | Jobs with the tenant on either source or destination side |
+| `result_type` | `reception`, `bridge`, `transmission`, `delivery`, `submission`, or `notify`; jobs matching at least one leg include all their legs |
+| `success` | `true` or `false`, based on the final primary outcome leg; submission/notify rows do not decide the outcome |
+| `origin` | `portal` for submission legs marked `source=portal`, or `non-portal` for everything else |
+| `number` | Substring match on caller or callee, using PostgreSQL `LIKE` semantics |
+| `job_uuid` | Exact job UUID |
+| `from`, `to` | Inclusive time bounds; RFC3339 timestamps or `YYYY-MM-DD` dates |
+| `limit` | Jobs per page, default 50, maximum 500 |
+| `offset` | Job offset, default 0 |
+
+**Response:**
+
+```json
+{
+  "total": 1,
+  "items": [
+    {
+      "job_uuid": "f0c648ff-702a-43e9-b8a3-d0ebffe70cd9",
+      "caller_id_number": "2364224783",
+      "caller_id_name": "Example",
+      "callee_number": "6042339777",
+      "src_tenant_id": 1,
+      "dst_tenant_id": 2,
+      "attempts": 1,
+      "leg_types": ["submission", "transmission"],
+      "success": true,
+      "status": "OK",
+      "transferred_pages": 3,
+      "total_pages": 3,
+      "first_ts": "2025-12-23T12:50:50Z",
+      "last_ts": "2025-12-23T12:51:30Z",
+      "portal": true,
+      "legs": ["...full FaxJobResult objects..."]
+    }
+  ]
+}
+```
+
+Groups are ordered by most recent activity; legs are ordered oldest first.
+Submission rows describe intake lifecycle (`queued`/`processed`), not call
+success. Notify rows record notification outcomes and do not change the job's
+outcome. See [ARCHITECTURE.md](ARCHITECTURE.md#fax_job_results) for leg fields.
 
 ---
 
@@ -687,12 +744,12 @@ DELETE /admin/fax-policies/pair-states/{id}
 **Rule payload:**
 ```json
 {
-  "scope": "dst",              
+  "scope": "dst",
   "dst_number": "5551234567",
-  "effect": "t38_off",         
-  "applies_to": "both",        
+  "effect": "t38_off",
+  "applies_to": "both",
   "enabled": true,
-  "expires_at": null,          
+  "expires_at": null,
   "notes": "carrier X refuses T.38 re-INVITE"
 }
 ```
@@ -820,7 +877,7 @@ curl -X GET "http://<HOST>:8080/fax/status?uuid=550e8400-e29b-41d4-a716-44665544
 POST /tenant/user/authenticate
 ```
 
-No middleware; the handler reads the Basic Auth header, decrypts the supplied password with `psk`, and compares.
+No middleware; the handler reads the Basic Auth header, decrypts the **stored** password with `psk`, and compares it with the supplied plaintext password.
 
 **Example:**
 ```bash
@@ -838,7 +895,7 @@ curl -X POST http://<HOST>:8080/tenant/user/authenticate \
 }
 ```
 
-Use the returned `api_key` for further authentication (or keep using the original `username:password` Basic Auth on `/fax/*`).
+Continue using the original `username:password` Basic Auth on `/fax/*`. The returned `api_key` is the tenant-user credential field exposed by the admin/self-service APIs; the current `/fax/*` middleware does not accept it as a substitute for the password.
 
 ---
 
@@ -861,3 +918,7 @@ Use the returned `api_key` for further authentication (or keep using the origina
 - [TENANTS.md](TENANTS.md) — Tenant and endpoint configuration
 - [ARCHITECTURE.md](ARCHITECTURE.md) — System architecture
 - [GATEWAYS.md](GATEWAYS.md) — FreeSWITCH gateway configuration
+- [PORTAL.md](PORTAL.md) — Portal architecture and gofaxserver integration
+- [PORTAL_USAGE.md](PORTAL_USAGE.md) — Portal organization and daily usage guide
+- [DIRECT_TENANTS.md](DIRECT_TENANTS.md) — Direct-integration tenant and API usage guide
+- [PORTAL_API_REFERENCE.md](PORTAL_API_REFERENCE.md) — Portal API and callbacks

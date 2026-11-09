@@ -487,7 +487,9 @@ curl -X POST http://<FAX_SERVER>:8080/admin/endpoint \
 ## Related Documentation
 
 - [INSTALLATION.md](INSTALLATION.md) — Full installation guide
-- [SETUP.md](SETUP.md) — Step-by-step setup procedure
+- [SETUP.md](SETUP.md) — Manual/API-based setup procedure
+- [DIRECT_TENANTS.md](DIRECT_TENANTS.md) — UI-first direct-tenant, gateway, and endpoint workflow
+- [PORTAL_USAGE.md](PORTAL_USAGE.md) — Portal organization onboarding, including optional PBX connectivity
 - [TENANTS.md](TENANTS.md) — Tenant and endpoint configuration
 - [ARCHITECTURE.md](ARCHITECTURE.md) — System architecture
 - [API_REFERENCE.md](API_REFERENCE.md) — Full API documentation

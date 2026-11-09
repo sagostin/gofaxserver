@@ -1,8 +1,8 @@
 # Architecture Overview
 
 This document describes the gofaxserver internals: data flow, in-memory state, T.38 negotiation, the database schema, and the HTTP API surface.
-
-A visual companion diagram is available in [`../gofaxserver.excalidraw`](../gofaxserver.excalidraw) (open with <https://excalidraw.com>).
+The optional portal is a separate service and identity domain; its current
+architecture is documented in [PORTAL.md](PORTAL.md#architecture-and-data-ownership).
 
 ## System Components
 
@@ -40,7 +40,39 @@ A visual companion diagram is available in [`../gofaxserver.excalidraw`](../gofa
 | **FaxTracker** | `gofaxserver/faxtracker.go` | In-memory state for in-flight jobs; exposed via `GET /admin/faxes`. |
 | **LogManager** | `gofaxlib/log.go` | Stdout + Loki dispatcher; all components push structured logs through it. |
 | **Fax Policy Engine** | `gofaxserver/faxpolicy.go`, `web_faxpolicy.go` | Postgres-backed T.38/ECM/V.17 policy rules + adaptive learning (replaces the old FreeSWITCH `mod_db` softmodem fallback), persisted flip-flop pair state, and `var_override` channel-variable overrides on outbound originate and inbound bridge legs (replaces the mod_db `override-<number>` realm). |
-| **Notify** | `gofaxserver/notify.go` | Async fan-out of `email_report`, `email_full`, `email_full_failure`, `webhook`, `webhook_form` to a tenant / number's `notify` string. |
+| **Notify** | `gofaxserver/notify.go` | Async fan-out of `email_report`, `email_full`, `email_full_failure`, `webhook`, `webhook_form`, and `portal` to a tenant / number's `notify` string. |
+
+### Optional portal control plane
+
+`portal/` builds `gofaxportal`, a separate Go/Iris service with an embedded Vue
+SPA and a dedicated PostgreSQL database. It does not import gofaxserver
+packages or share its identity tables. The portal calls this service's HTTP API
+in two security contexts:
+
+- Basic `admin:<web.api_key>` for `/admin/*` tenant, number, endpoint, gateway,
+  dialplan, policy, security, and result operations.
+- An org's generated `svc_*` tenant-user username/password for `/fax/send` and
+  `/fax/status`.
+
+A portal org stores `gofax_tenant_id`, which links it to the core tenant created
+during org provisioning. Its local number mirrors store `gofax_number_id`.
+Portal users, sessions, CSRF tokens, TOTP secrets, number assignments, and
+encrypted inbound PDFs remain in the portal database. Core `tenant_users` are
+machine/direct-integration credentials, not portal end-user accounts.
+
+For inbound delivery, a number-scoped `endpoint_type=portal` endpoint causes
+the queue to POST the received PDF to
+`/portal/api/inbound/{svc_username}`. A `portal->{svc_username}` notify segment
+also posts final outbound status to `/portal/api/notify/{svc_username}`. Both
+callbacks use the core `portal.url` and optional shared `portal.api_key`. The
+portal's poller remains the status convergence mechanism if a callback is
+missed.
+
+Portal-managed orgs and direct-integration tenants share the core router,
+queue, gateways, and result tables. Creating a portal org creates a new core
+tenant; there is no adopt-existing-tenant operation. See
+[PORTAL.md](PORTAL.md) for account/RBAC details and
+[PORTAL_API_REFERENCE.md](PORTAL_API_REFERENCE.md) for the complete portal API.
 
 ---
 
@@ -166,12 +198,13 @@ The actual decision flow:
 
 ## Web API Routes
 
-Defined in `gofaxserver/web.go:19-66`:
+Defined in `loadWebPaths` (`gofaxserver/web.go`):
 
 ```
 /admin/*  - Basic auth against web.api_key
   GET    /reload                - Hot-reload config from DB
   GET    /faxes                 - List active fax jobs
+  GET    /fax-results           - List persisted job/attempt/notify results, grouped by UUID
   GET    /tenants               - List tenants (numbers preloaded)
   GET    /numbers               - List tenant numbers (optional ?tenant_id=)
   GET    /users                 - List tenant users, redacted (optional ?tenant_id=)
@@ -260,7 +293,7 @@ GORM models in `gofaxserver/`. Auto-migrated on startup (`gofaxserver/db.go:migr
 A denormalized record of every fax attempt — one row per attempt, written from `queue.go:storeQueueFaxResult` via `QueueFaxResult`. Key fields:
 
 - `job_uuid`, `call_uuid` (correlation)
-- `result_type` — `submission` (portal/API intake), `reception`, `bridge`, `transmission`, or `delivery` (webhook/email/portal)
+- `result_type` — `submission` (portal/API intake), `reception`, `bridge`, `transmission`, `delivery` (webhook/email/portal), or `notify` (notification dispatch outcome)
 - `attempt_number`, `endpoint_id`, `endpoint_type` — which endpoint and which retry (submissions use attempt 0)
 - `gateway` — actual FreeSWITCH gateway: the winning gateway for transmissions (captured from `variable_gofax_gw` on the channel), the arrival gateway (`SourceInfo.Source`) for receptions/bridges
 - `start_ts`, `end_ts`, `hangup_cause`, `transferred_pages`, `success`, `result_text`, `t38_status`, `v17_disabled` — outcome
@@ -342,8 +375,9 @@ PostgreSQL SSL mode and timezone are environment-variable overrides (`POSTGRES_S
 - [INSTALLATION.md](INSTALLATION.md) — Full installation guide
 - [SETUP.md](SETUP.md) — Step-by-step tenant setup procedure
 - [TENANTS.md](TENANTS.md) — Tenant, endpoint, and notify configuration
-- [API_REFERENCE.md](API_REFERENCE.md) — Full HTTP API documentation
+- [API_REFERENCE.md](API_REFERENCE.md) — Full core HTTP API documentation
+- [PORTAL.md](PORTAL.md) — Portal architecture, accounts, integration, and operations
+- [PORTAL_API_REFERENCE.md](PORTAL_API_REFERENCE.md) — Full portal HTTP API documentation
 - [GATEWAYS.md](GATEWAYS.md) — FreeSWITCH gateway configuration
 - [ROADMAP.md](ROADMAP.md) — Planned / proposed work items
 - [`../BACKUP.md`](../BACKUP.md) — Backup and restore procedures
-- [`../gofaxserver.excalidraw`](../gofaxserver.excalidraw) — Visual architecture diagram

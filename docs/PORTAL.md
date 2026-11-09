@@ -8,6 +8,11 @@ HTTP API (outbound + admin) and receives inbound faxes from gofaxserver over a
 single delivery endpoint (`POST /portal/api/inbound/<svc_username>`, see
 [Receiving faxes](#receiving-faxes-inbound)).
 
+> **Task-oriented guides:** [PORTAL_USAGE.md](PORTAL_USAGE.md) walks through
+> creating portal orgs, users, and numbers and using the portal day to day.
+> [DIRECT_TENANTS.md](DIRECT_TENANTS.md) covers non-portal API users,
+> gateways, and endpoints.
+
 ```
 Browser ──(session cookie)──► Portal :8081 ──┬─(admin:<API_KEY>)──► gofaxserver /admin/*
    ▲                                         └─(svc_<org>:<pw>)──► gofaxserver /fax/send, /fax/status
@@ -25,6 +30,72 @@ Neither the admin API key nor service-account passwords ever reach the browser.
 > and users via `/admin/*` (see [SETUP.md](SETUP.md)) and their on-site
 > systems call `/fax/*` with their own tenant-user username/password. Both
 > share the same tenant database, queue, and gateways.
+
+## Architecture and data ownership
+
+The portal is a control plane and end-user application in front of gofaxserver,
+not another routing engine and not an extension of gofaxserver's login system.
+It is a separate Go module and binary with its own PostgreSQL schema. The two
+services communicate over HTTP; the portal never imports gofaxserver packages
+or writes gofaxserver tables directly.
+
+```
+                                      Portal PostgreSQL :5433
+                                      ┌───────────────────────┐
+                                      │ orgs, portal_users    │
+                                      │ numbers, user_numbers │
+                                      │ fax_jobs, inbound     │
+                                      │ sessions, MFA, audit  │
+                                      └──────────▲────────────┘
+                                                 │ GORM
+Browser ── HTTPS/session cookie ──► Caddy ──► gofaxportal :8081
+                                      │  Vue SPA + Iris API  │
+                                      └───────┬───────▲──────┘
+                         admin:<web.api_key>  │       │ X-API-Key + svc path
+                         svc_* Basic Auth     │       │ inbound PDF / status
+                                              ▼       │
+                                      gofaxserver :8080
+                                      │ router, queue, API │
+                                      └───────┬───────▲──────┘
+                                              │ GORM  │ ESL :8021/:8022
+                                      Core PostgreSQL │ FreeSWITCH
+                                      tenants, users, │ mod_sofia/spandsp
+                                      numbers, routes,│
+                                      fax_job_results │
+                                      └───────────────┘
+```
+
+There are four distinct API trust paths:
+
+| Path | Credentials | Purpose |
+|---|---|---|
+| Browser → `/portal/api/*` | Portal session cookie; `X-CSRF-Token` on mutations | Human admin and org-user actions |
+| Portal → gofaxserver `/admin/*` | Basic `admin:<web.api_key>` | Tenant, number, endpoint, gateway, policy, and result administration |
+| Portal → gofaxserver `/fax/*`, `/tenant/user/authenticate` | The org's `svc_*` username/password | Sending and per-org status polling |
+| gofaxserver → `/portal/api/inbound/{svc_username}`, `/notify/{svc_username}` | Optional shared `X-API-Key`; service-account path selects the org | Inbound fax and final-status callbacks; no browser session or CSRF |
+
+The browser never receives the gofaxserver admin key, org service-account
+password, or callback pre-shared key.
+
+### Which database owns what
+
+| Portal PostgreSQL | gofaxserver PostgreSQL | Link between them |
+|---|---|---|
+| `orgs` | `tenants` | `orgs.gofax_tenant_id = tenants.id` |
+| `portal_users` | No corresponding rows for portal logins | Portal-local identity; `role` + nullable `org_id` |
+| `numbers` | `tenant_numbers` | `numbers.gofax_number_id = tenant_numbers.id` |
+| `user_numbers` | No corresponding rows | Portal-only per-user number allowlist and inbox visibility |
+| `fax_jobs` | `fax_job_results` and in-memory tracker | Shared upstream `job_uuid` |
+| `inbound_faxes` | Reception/delivery rows in `fax_job_results` | Shared `job_uuid`; encrypted PDF exists only in portal DB |
+| `sessions`, `pending_auths`, TOTP secrets | No corresponding rows | Portal-only web authentication |
+| `audit_logs`, branding, prepared documents | No corresponding rows | Portal-only operational state |
+| No local mirror for direct tenants | `tenant_users` for service/direct API accounts | Org service username is stored on `orgs`; direct tenants remain backend-only |
+
+The portal's `numbers` table is a deliberate mirror, not a second routing
+source of truth. gofaxserver resolves calls from its own tenant, number, and
+endpoint rows. Portal handlers enforce the narrower per-user rules before they
+call gofaxserver, and gofaxserver independently enforces tenant ownership of
+the caller number.
 
 ## Quick start (from zero)
 
@@ -63,49 +134,200 @@ Neither the admin API key nor service-account passwords ever reach the browser.
    Separated/standalone installs get **no** bundled proxy — front :8081 with
    your own. While on plain HTTP,
    set `PORTAL_COOKIE_SECURE=false` in `portal/.env` or logins won't stick.
-5. **First login** — sign in with the bootstrap admin, then immediately
-   Admin → Users → Reset PW (the bootstrap password lives in plaintext env
-   until rotated); afterwards the bootstrap env vars can be blanked.
-6. **Provision a customer** — Admin → Orgs: create org (auto-provisions the
-   gofaxserver tenant + service account) → Numbers: add number → Users: create
-   fax user → Numbers: assign number to the user (also wires the receipt
-   email). If the customer needs a PBX gateway, follow
+5. **First login** — sign in with the bootstrap admin, then immediately rotate
+   its password through the authenticated admin API as shown in
+   [Bootstrap and global-admin password rotation](#bootstrap-and-global-admin-password-rotation).
+   The current SPA has no global-admin password screen, and the bootstrap
+   password otherwise remains in plaintext env/config until removed.
+6. **Provision a customer** — Admin → Orgs: create org (auto-provisions a new
+   gofaxserver tenant + service account) → Manage → Numbers: add number →
+   Users: create fax user → Numbers: assign number to the user (also wires the
+   receipt email and inbox access). Org → Settings configures inbound
+   retention. If the customer needs a PBX gateway, follow
    [Adding a new customer whose PBX delivers/receives via FreeSWITCH](#adding-a-new-customer-whose-pbx-deliversreceives-via-freeswitch).
 7. **Verify** — walk the [First-run smoke checklist](#first-run-smoke-checklist).
 
 ## Concepts
 
-- **Organization** — a portal tenant. Creating one provisions a matching
-  gofaxserver `tenant` plus a single generated **service account**
-  (`svc_<slug>`) whose credentials are stored AES-256-GCM encrypted in the
-  portal DB. Portal users are *not* created on gofaxserver. Admin → Orgs →
-  **Rotate credentials** generates a fresh password + API key, pushes them
-  upstream (recreating the upstream user if it was deleted out-of-band),
-  verifies them, and only then stores the new sealed password.
-- **Numbers** — each outbound number is registered on gofaxserver under the
-  org's tenant and mirrored locally. Assigning a number to portal users both
-  allows them to use it as caller ID and merges their emails into the
-  number's `notify` string as `email_report->a@x;b@y`, so gofaxserver itself
-  emails PDF completion receipts (see "How receipts actually work" below).
-  Only assigned users who are active, have an email, **and have the
-  per-user "receipt emails" (`email_notify`) toggle on** are merged — users
-  with the toggle off keep portal/inbox access but receive no emails. The
-  notify string is re-pushed automatically whenever an assigned user's
-  email, active flag, or `email_notify` toggle changes, and on user
-  deletion; Admin → Orgs → **Re-sync notify** re-pushes every number in an
-  org on demand.
-- **Fax users** — live only in the portal DB (bcrypt). They can send faxes
-  using *assigned* numbers only and see their own job history with live status.
-- **Admins** — global accounts that manage orgs, numbers, assignments, portal
-  users, endpoints, active faxes, all jobs, and the audit log.
-- **Poller** — reconciles job state every few seconds from `/fax/status`
-  (per-org svc credentials) plus `/admin/faxes` (tracker snapshot) to derive
-  terminal `success` / `failed` states.
-- **Inbound (receiving)** — numbers with the **Inbox** toggle on (default)
-  get a `portal`-type endpoint auto-provisioned on gofaxserver; faxes
-  received on them are delivered into the portal, stored **encrypted at
-  rest**, and shown to the users assigned to that number. See
-  "Receiving faxes" below.
+- **Organization** — a portal control-plane tenant. Creating one provisions a
+  new gofaxserver `tenant` plus one generated **service account**
+  (`svc_<slug>_<random>`) whose password is stored AES-256-GCM encrypted in the
+  portal DB. Portal users are not created on gofaxserver.
+- **Org user / fax user** — a `portal_users` row with `role=user` and one
+  `org_id`. There is no separate `OrgUser` table and no many-to-many org
+  membership. Usernames are globally unique across the portal, not unique only
+  within an org. Passwords are bcrypt hashes local to the portal.
+- **Global admin** — a `portal_users` row with `role=admin`, normally with no
+  `org_id`. Admins manage every org and backend administration surface. There
+  is no org-scoped admin role and no self-service org administration.
+- **Numbers and assignments** — each number is registered on gofaxserver under
+  the org's tenant and mirrored locally. `user_numbers` assigns portal users to
+  local numbers. That one assignment controls outbound caller-ID permission,
+  inbound inbox visibility, and inclusion in completion-receipt email rules.
+- **Direct-integration tenant** — a gofaxserver tenant used by an external
+  system rather than by portal end users. Its `tenant_users` are API
+  credentials, not portal accounts, and it has no portal org, users, or inbox.
+- **Poller** — reconciles portal job state every few seconds from `/fax/status`
+  using per-org service credentials, plus `/admin/faxes` for active-job state.
+  It remains the convergence mechanism when a status callback is missed.
+- **Inbound inbox** — numbers with **Inbox** enabled get a gofaxserver
+  `endpoint_type=portal` endpoint. Received PDFs are encrypted in the portal DB
+  and visible to users currently assigned to the receiving number.
+
+### Role and content-access matrix
+
+| Capability | Global admin | Org user |
+|---|---|---|
+| Log into the portal | Yes | Yes, if user and org are active |
+| Org-enforced TOTP | Not covered by org policy | Required when enabled on the org |
+| Manage all orgs, users, numbers, and assignments | Yes | No |
+| Manage direct tenants, endpoints, gateways, dialplan, policies, security, and branding | Yes | No |
+| View all portal job and inbound metadata | Yes | No; own jobs and assigned-number inbox only |
+| Send faxes | No; admin role is excluded from the user realm | Yes, using active assigned numbers only |
+| View own prepared documents and previews | N/A | Yes, owner-scoped |
+| Download a received fax PDF | **No admin content route exists** | Yes, only for an assigned matched number |
+| View upstream call/job metadata | Yes | Limited to own portal job history |
+| Delete inbound fax rows/PDFs | Yes, audited | No |
+
+Admins are managers, not implicit fax users. In particular, global admins do
+not bypass the user realm to read fax content. Unmatched inbound faxes appear
+in admin metadata, but their PDFs cannot be downloaded through any admin API.
+
+### Credential and secret map
+
+| Secret/account | Where it lives | What it authenticates | Browser visible? |
+|---|---|---|---|
+| Portal user password | bcrypt hash in portal DB | Portal password login | Only while the user submits it |
+| Portal session token | SHA-256 hash in portal DB | `gofaxportal_session` cookie | HttpOnly cookie only |
+| CSRF token | Per-session portal DB row | `X-CSRF-Token` on browser mutations | Returned by login/`auth/me` to the SPA |
+| TOTP shared secret | Domain-separated AES-GCM sealed in portal DB | Portal's second factor | QR/manual secret shown during enrollment only |
+| Org `svc_*` password | AES-GCM sealed on `orgs` in portal DB; encrypted by gofaxserver upstream | Portal → `/fax/send`, `/fax/status`, service-account verification | Never |
+| Direct tenant-user password | Encrypted by gofaxserver with core `psk` | External system → `/fax/*` and `/tenant/user/authenticate` | Returned once when created through the portal |
+| Direct tenant-user API key | gofaxserver `tenant_users.api_key` | Metadata/credential field returned by direct-user APIs; `/fax/*` still uses username/password | Visible in the direct-tenant admin UI |
+| gofaxserver `web.api_key` | Core config and portal config | Portal → gofaxserver `/admin/*` as Basic `admin:<key>` | Never |
+| Callback pre-shared key | Core `portal.api_key` and portal `inbound_api_key` | gofaxserver → inbound/status `X-API-Key` | Never |
+| Portal `encryption_key` | Portal config and backups | Service-password, inbound-fax, prepared-document, and TOTP sealing domains | Never |
+
+The callback path's `{svc_username}` identifies the org; it is not a second
+password check. Configure the shared callback key whenever the callback is not
+strictly loopback-only.
+
+## Organization and tenant lifecycle
+
+### Create and link
+
+`POST /portal/api/admin/orgs` currently performs this sequence:
+
+1. Create a **new** gofaxserver tenant using the admin API key.
+2. Generate a `svc_*` username, random password, and API key, then create that
+   tenant user upstream.
+3. Verify the service username/password through `/tenant/user/authenticate`.
+4. Seal the service password and save the portal org with the returned
+   `gofax_tenant_id` and `svc_username`.
+
+Later failures trigger a best-effort compensating upstream tenant deletion.
+The org's service API key is rotated with the account but is not what the
+portal uses for `/fax/*`; those calls use the service username/password.
+
+**There is no adopt-existing-tenant operation.** Creating an org always creates
+a new gofaxserver tenant. Admin → Tenants can manage pre-existing direct
+tenants, but that does not turn them into portal orgs or give them portal
+users. This distinction is important when copying the model to a system whose
+routing tenants already exist.
+
+### Numbers, users, and derived notify rules
+
+Adding a number creates the upstream `tenant_number`, then the local mirror.
+With Inbox enabled it also creates a number-scoped `portal` endpoint whose
+value is the org's service username. Assigning users recomputes and pushes the
+number's notify string:
+
+```
+email_report->active.assigned.users@example.com,portal->svc_org[,custom segments…]
+```
+
+The `email_report` segment is included only for active assigned users with an
+email and `email_notify=true`; `portal->` is always present. Changing a user's
+email, active flag, notification toggle, assignments, or deleting the user
+re-pushes affected numbers. Custom segments stored in the portal are preserved;
+out-of-band upstream edits are reported as drift and can be overwritten by a
+portal resync.
+
+The same assignment list gates sending and inbox access. Deactivating a number
+removes it from the user's active outbound list; removing an assignment also
+removes that user's inbox visibility for subsequently queried historical rows.
+
+### Activate, deactivate, purge, and recover
+
+| Action | Portal effect | Upstream effect |
+|---|---|---|
+| Deactivate org | Blocks new org-user logins and every user-realm request; admin management remains available | Tenant and routes are left intact |
+| Reactivate org | Restores org-user access, subject to user active/TOTP state | No change |
+| Disable org 2FA | Bypasses TOTP for that org's users but retains their sealed secrets | No change; gofaxserver never sees TOTP |
+| Rotate credentials | Stores a newly sealed password after upstream verification | Updates or recreates the org's service user with a new password/API key |
+| Reconcile | Read-only report of tenant, service-auth, number, and notify drift | Reads live tenants, users, numbers, and service authentication |
+| Re-sync notify | Recomputes all derived + custom number rules | Rewrites each upstream number's notify field |
+| Purge org | Deletes local numbers, inbound rows, and assignments; deactivates users and revokes their sessions; deletes the org row | Best-effort deletion of portal endpoints, numbers, and tenant |
+
+Purge is destructive and is not an atomic cross-database transaction.
+Portal-endpoint and per-number deletion errors are ignored. Only the final
+upstream tenant-deletion error is included in the audit detail; none of these
+best-effort upstream failures stops the local purge or prevents the
+`purged:true` response. Treat backups and the reconciliation report as
+prerequisites for any recovery planning.
+
+Do not hand-edit a portal-owned tenant or its `svc_*` user through the direct
+tenant UI, CLI, or curl. Use **Rotate credentials**, **Re-sync notify**, and
+**Reconcile** so the portal mirror and sealed credentials remain valid.
+
+## Portal UI map
+
+The Vue SPA is served under `/portal` and uses separate role homes.
+
+| Area | Route | Purpose |
+|---|---|---|
+| User: Send Fax | `/portal/app` | Prepare, preview, and send using assigned caller IDs |
+| User: My Faxes | `/portal/app/faxes` | Own job history and live/terminal state |
+| User: Inbox | `/portal/app/inbox` | Assigned-number inbound faxes and PDF downloads |
+| Admin: Orgs | `/portal/admin` and `/portal/admin/orgs/:id/{users,numbers,settings}` | Org lifecycle, org users, numbers, assignments, 2FA, and retention |
+| Admin: Tenants | `/portal/admin/tenants` | Direct gofaxserver tenants, tenant users, and numbers |
+| Admin: Active Faxes / All Jobs / Inbound Faxes | `/portal/admin/{active,jobs,inbound}` | Active calls, all local and upstream results, inbound metadata |
+| Admin: Security / Audit | `/portal/admin/{security,audit}` | SIP sentry and portal audit trail |
+| Admin: Configure | `/portal/admin/{endpoints,gateways,templates,dialplan,fax-policies,branding}` | Backend routing and portal branding administration |
+
+The legacy `/admin/users` and `/admin/numbers` SPA paths redirect to Orgs.
+Org-user management lives under **Admin → Orgs → Manage → Users**. The current
+SPA has no global-admin creation or password-reset screen; those operations
+use the authenticated admin API described below.
+
+### Bootstrap and global-admin password rotation
+
+The bootstrap account is created only when the entire `portal_users` table is
+empty. Once any user exists, restarting with bootstrap variables set does not
+reset a password or create a recovery admin.
+
+After the first login, rotate the bootstrap password through
+`POST /portal/api/admin/users/{id}/password`. The response from login contains
+both the admin `id` and session `csrf_token`. For example:
+
+```bash
+# Save the session cookie; copy id and csrf_token from the JSON response.
+curl -c portal.cookies -H 'Content-Type: application/json' \
+  -d '{"username":"admin","password":"<bootstrap-password>"}' \
+  https://<host>/portal/api/auth/login
+
+curl -b portal.cookies \
+  -H 'Content-Type: application/json' \
+  -H 'X-CSRF-Token: <csrf_token>' \
+  -d '{"password":"<new-password-at-least-10-chars>"}' \
+  https://<host>/portal/api/admin/users/<admin-id>/password
+```
+
+Password reset revokes all of that user's sessions. Additional global admins
+can be created with `POST /portal/api/admin/users` using `role:"admin"` and no
+`org_id`; org users are created in the org UI with `role:"user"` and a required
+`org_id`. Admin creation accepts a nonempty password, while the password-reset
+operation enforces at least 10 characters. Use a strong password for both.
 
 ## Receiving faxes (inbound)
 
@@ -142,19 +364,59 @@ the portal) get a non-retriable 404.
 they touch the database (`inbound_faxes.file_enc` bytea). The key is
 domain-separated from the service-account password box — both derive from
 `encryption_key`, but blobs sealed for one purpose cannot be opened with the
-other box. The plaintext SHA-256 + size are stored alongside and re-verified
-on every decryption. Losing/rotating `encryption_key` makes stored faxes
-undecryptable, so back it up with the DB. Plaintext exists only in memory
-while serving a download.
+other box. The plaintext SHA-256 and byte size are stored alongside; the
+SHA-256 is re-verified on every decryption. Losing/rotating `encryption_key`
+makes stored faxes undecryptable, so back it up with the DB. Plaintext exists
+only in memory while serving a download.
 
 **Visibility.** A fax is linked to the org (via the service account) and to
 the mirrored number (via the callee). Users see inbox items for numbers on
-their assignment list — the same per-user list that gates outbound sending —
-and can view/download the decrypted PDF. Faxes whose callee isn't mirrored
-in the portal are stored but visible to admins only (shown as "unmatched").
-Delivery is idempotent on `(org, job_uuid)`, so gofaxserver retries never
-duplicate an inbox entry. Retention is manual: admins can delete inbound
-faxes; purging an org deletes its stored faxes too.
+their current assignment list — the same per-user list that gates outbound
+sending — and can view/download the decrypted PDF. Faxes whose callee isn't
+mirrored in the portal are stored with `number_id=null` and appear as
+"unmatched" in admin metadata. Admin inbound access is deliberately limited
+to metadata, upstream attempt details, and audited deletion; there is no admin
+PDF route. Delivery is idempotent on `(org, job_uuid)`, so gofaxserver retries
+never duplicate an inbox entry.
+
+**Retention.** Each org has a `retention_days` setting under **Admin → Orgs →
+Manage → Settings**. The default is 30 days, valid nonzero values are 1–3650,
+and 0 keeps inbound faxes indefinitely. The retention worker runs at startup
+and hourly, deleting expired inbound rows and their sealed PDFs in batches.
+Outbound `fax_jobs` metadata and upstream `fax_job_results` are not deleted.
+Admins can also delete individual inbound rows manually; purging an org deletes
+its stored inbound faxes too. The same worker independently sweeps expired
+prepared outbound documents and previews according to their converter TTL.
+
+## Outbound send and status flow
+
+1. The user prepares a document or chooses the legacy one-shot PDF/TIFF path.
+   Preparation, conversion, previews, and cover-page generation happen in the
+   portal. Prepared content is sealed in the portal DB and owner-checked.
+2. `POST /portal/api/faxes` revalidates the session, user realm, org state,
+   rate limit, upload, and exact `caller_number` against the user's active
+   assignments. This is narrower than gofaxserver's tenant-level check.
+3. The portal unseals the org's service password and calls
+   `POST /fax/send` with Basic `svc_*` credentials, the document,
+   `caller_number`, `callee_number`, and `source=portal`.
+4. gofaxserver validates that the caller number belongs to the authenticated
+   service account's tenant, creates the job UUID and submission result, then
+   applies dialplan transforms and resolves source/destination tenants,
+   endpoints, gateway policy, queue retries, and FreeSWITCH transmission.
+5. After upstream acceptance, the portal inserts its own `fax_jobs` row with
+   the same UUID, org/user ownership, numbers, filename, and `queued` state.
+   A successful prepared upload is deleted at this point. If the local insert
+   fails after upstream acceptance, the API returns 500 **with the upstream
+   `job_uuid`** so the accepted job is not silently lost.
+6. The portal learns progress in two ways: the final-status callback updates
+   nonterminal jobs immediately, while the poller reads `/fax/status` and the
+   active-fax tracker. Duplicate/late callbacks never regress a terminal job,
+   and polling converges missed callbacks. Jobs with no terminal upstream
+   result after 24 hours are marked failed by the poller.
+
+For routing and delivery semantics after handoff, see
+[TENANTS.md](TENANTS.md#endpoint-resolution--delivery-semantics) and
+[ARCHITECTURE.md](ARCHITECTURE.md#data-flow).
 
 ## How receipts actually work (verified against gofaxserver source)
 
@@ -180,8 +442,9 @@ Behavior details worth knowing:
   is not failure-gated (`email_full_failure` is).
 - Multiple recipients on one entry are `;`-separated (the SMTP layer splits).
 - Number-level and tenant-level `notify` are **merged** at dispatch — both
-  fire, deduplicated by `type->destination` (see TENANTS.md). The portal only
-  ever writes number-level strings.
+  fire, deduplicated by `type->destination` (see TENANTS.md). Assignment and
+  number-resync operations write number-level strings; an org's separate
+  `tenant_notify` setting writes tenant-level rules.
 - **Custom notify rules** survive re-syncs because the portal owns them: each
   number has a `custom_notify` field and each org an optional `tenant_notify`
   field (both validated `type->destination[,…]` segment lists). The derived
@@ -325,8 +588,9 @@ For each tenant you can:
 - create/rename/delete the tenant and set its notify list,
 - manage **auth users** (username/password + API key) used for direct
   `/fax/send` basic-auth sending and `/tenant/user/authenticate`; blank
-  password/API key on creation auto-generates them, and the credentials are
-  shown exactly once,
+  password/API key on creation auto-generates them. The plaintext password is
+  returned only in the creation response and cannot be retrieved later; API
+  keys remain visible in the direct-tenant admin UI and list responses,
 - assign/remove **numbers** (number, caller-ID name, fax header, notify) —
   including to tenants that were created out-of-band (imported databases,
   CLI provisioning).
@@ -400,63 +664,107 @@ prepare flow.
 
 ## Configuration
 
-Copy `config.json.sample` to `config.json` or configure purely via env vars:
+Copy `portal/config.json.sample` to `portal/config.json`, configure through
+supported environment variables, or use both. The loader starts with defaults,
+overlays the JSON file when present, then applies recognized environment
+overrides. A missing file is allowed.
 
-| Env | Purpose |
-|-----|---------|
-| `PORTAL_LISTEN` | listen addr (default `:8081`) |
-| `PORTAL_DB_*` | `HOST`, `PORT`, `USER`, `PASSWORD`, `NAME`, `SSLMODE` — the compose stack's own postgres listens on **5433**; the same values auto-create that container's user/database on first boot |
-| `PORTAL_DB_LISTEN_ADDRESSES` | portal DB bind address; default `127.0.0.1` (localhost only), set `0.0.0.0` temporarily for remote debug access (firewall :5433) |
-| `PORTAL_SESSION_SECRET` | required; any long random string |
-| `PORTAL_ENCRYPTION_KEY` | required; long random string (seals svc passwords) |
-| `PORTAL_GOFAX_BASE_URL` | default `http://127.0.0.1:8080` |
-| `PORTAL_ADMIN_API_KEY` | required; matches gofaxserver `web.api_key` |
-| `PORTAL_INBOUND_API_KEY` | optional pre-shared key for inbound fax delivery; must match gofaxserver `portal.api_key` |
-| `PORTAL_BOOTSTRAP_USERNAME/PASSWORD/EMAIL` | creates the first admin when DB empty |
-| `PORTAL_CONVERTER_ENABLED` | portal-side conversion pipeline (default `true`) |
-| `PORTAL_GOTENBERG_URL` | Gotenberg sidecar for docx/doc (default `http://127.0.0.1:3200`) |
-| `GOTENBERG_PORT` | loopback port the Gotenberg container publishes (default `3200`) |
-| `PORTAL_GS_BIN` / `PORTAL_MAGICK_BIN` | binary paths for previews / tiff→pdf (defaults `gs`, `magick`) |
-| `PORTAL_CONVERTER_TTL_MINUTES` | prepared-doc lifetime in the DB (default `60`) |
-| `PORTAL_CONVERTER_MAX_PAGES` | page cap after conversion (default `50`) |
-| `PORTAL_CONVERTER_DEFAULT_FIT` | image fit default: `constrain` / `fill` / `stretch` |
-| `PORTAL_PREPARE_RATE_PER_HOUR` | prepare rate limit per user (default `240`) |
+### Settings and Compose pass-through
+
+**Forwarded** below means the checked-in `portal/docker-compose.yml` explicitly
+passes the variable into the `gofaxportal` container. Writing an unforwarded
+variable in `portal/.env` does **not** make it visible to the portal process;
+use the mounted JSON config for those settings or add the variable through a
+Compose override. This distinction currently matters for the callback key,
+trusted proxies, and several converter/rate settings.
+
+| JSON key / default | Environment override | Forwarded | Purpose |
+|---|---|---:|---|
+| `listen` (`:8081`) | `PORTAL_LISTEN` | No | Portal HTTP listen address |
+| `cookie_secure` (Go default false; Compose default true) | `PORTAL_COOKIE_SECURE` | Yes | Sets Secure on the session cookie; required for HTTPS, must be off for plain HTTP |
+| `database.host/port/user/password/database` | `PORTAL_DB_HOST`, `PORTAL_DB_PORT`, `PORTAL_DB_USER`, `PORTAL_DB_PASSWORD`, `PORTAL_DB_NAME` | Yes | Portal-only PostgreSQL connection; Compose defaults to port 5433 |
+| `database.sslmode` (`disable`) | `PORTAL_DB_SSLMODE` | No | PostgreSQL SSL mode |
+| `database.timezone` (`America/Vancouver`) | None | N/A | PostgreSQL session timezone |
+| `session_secret` (required) | `PORTAL_SESSION_SECRET` | Yes | Random secret for the portal deployment |
+| `encryption_key` (required) | `PORTAL_ENCRYPTION_KEY` | Yes | Root key for domain-separated service-password, fax, prepared-document, and TOTP encryption; back up with the DB |
+| `gofaxserver.base_url` (`http://127.0.0.1:8080`) | `PORTAL_GOFAX_BASE_URL` | Yes | gofaxserver API base URL |
+| `gofaxserver.admin_api_key` (required) | `PORTAL_ADMIN_API_KEY` | Yes | Matches gofaxserver `web.api_key` |
+| `inbound_api_key` (empty) | `PORTAL_INBOUND_API_KEY` | **No** | Shared `X-API-Key` for inbound and status callbacks; must match core `portal.api_key` |
+| `trusted_proxies` (`127.0.0.1`, `::1`) | `PORTAL_TRUSTED_PROXIES` (comma-separated) | **No** | Direct proxy peers allowed to supply forwarded client-IP headers |
+| `poll_interval_seconds` (5) | None | N/A | Outbound status reconciliation interval |
+| `upload_max_mb` (20) | None | N/A | Raw upload and decoded inbound-PDF limit |
+| `login_rate_per_minute` (5) | None | N/A | Login/TOTP sliding-window limit |
+| `send_rate_per_hour` (120) | None | N/A | Per-user send limit |
+| `prepare_rate_per_hour` (240) | `PORTAL_PREPARE_RATE_PER_HOUR` | **No** | Per-user prepare limit |
+| `bootstrap_admin.username` (`admin`) | `PORTAL_BOOTSTRAP_USERNAME` | Yes | First portal admin username |
+| `bootstrap_admin.password` (empty) | `PORTAL_BOOTSTRAP_PASSWORD` | Yes | Creates the first admin only when the user table is empty |
+| `bootstrap_admin.email` (empty) | `PORTAL_BOOTSTRAP_EMAIL` | **No** | Optional first-admin email |
+| `converter.enabled` (true) | `PORTAL_CONVERTER_ENABLED` | Yes | Enables prepare/conversion routes |
+| `converter.gotenberg_url` (`http://127.0.0.1:3200`) | `PORTAL_GOTENBERG_URL` | Yes | DOC/DOCX conversion sidecar |
+| `converter.ghostscript_bin` (`gs`) | `PORTAL_GS_BIN` | **No** | Preview renderer |
+| `converter.imagemagick_bin` (`magick`) | `PORTAL_MAGICK_BIN` | **No** | TIFF conversion |
+| `converter.prepare_ttl_minutes` (60) | `PORTAL_CONVERTER_TTL_MINUTES` | **No** | Prepared-document lifetime |
+| `converter.max_pages` (50) | `PORTAL_CONVERTER_MAX_PAGES` | **No** | Converted-document page cap |
+| `converter.default_fit_mode` (`constrain`) | `PORTAL_CONVERTER_DEFAULT_FIT` | **No** | `constrain`, `fill`, or `stretch` |
+| Compose-only DB bind (`127.0.0.1`) | `PORTAL_DB_LISTEN_ADDRESSES` | PostgreSQL only | Portal PostgreSQL listen address, not a portal application setting |
+| Compose-only Gotenberg publish port (3200) | `GOTENBERG_PORT` | Gotenberg only | Loopback host port mapped to Gotenberg container port 3000 |
+
+The JSON sample uses DB port **5432** for a host-binary/external-PostgreSQL
+setup. `portal/sample.env` and the Compose stack use **5433** for the dedicated
+portal PostgreSQL container. These are deployment-specific defaults, not two
+names for the same database.
+
+Environment overrides only apply when recognized. In particular,
+`PORTAL_COOKIE_SECURE=true` or `1` enables Secure cookies, but `false` cannot
+override `"cookie_secure": true` from a mounted JSON file. Change the JSON value
+to `false` for plain HTTP in that mode. Invalid/nonpositive numeric environment
+overrides are ignored, preserving the current JSON or built-in value.
 
 On first start with an empty user table and a bootstrap password set, an
-initial admin account is created.
+initial global admin is created. If omitted on an empty DB, the portal starts,
+logs a warning, and nobody can log in until the variable is set and the portal
+restarts. Bootstrap variables are ignored once any portal user exists; they
+are not a general lockout-recovery mechanism.
 
 > **Why a bootstrap password even though gofaxserver is already deployed?**
-> Portal logins never touch gofaxserver's `tenant_users` — users live only in
-> the portal's own DB (bcrypt), which starts **empty**. Without one initial
-> account there is no way to sign in and create admins/orgs. The bootstrap
-> vars are used exactly once (when the user table is empty); afterwards you
-> can blank them and manage all further users in the Admin → Users UI. If
-> omitted on an empty DB, the portal starts but logs a warning and nobody can
-> log in until the var is set and the portal restarts.
+> Portal logins never use gofaxserver `tenant_users`. Portal identities live in
+> the portal's own initially empty database, so one initial global admin is
+> needed before the admin API/UI can be used. Rotate its password as described
+> in [Bootstrap and global-admin password rotation](#bootstrap-and-global-admin-password-rotation),
+> then blank the bootstrap password.
 
 ### How config reaches the container
 
-Both modes work — pick one:
-
-- **Env-only (default in `portal/docker-compose.yml`):** no file needed. The
-  container's CMD passes `-c /etc/gofaxportal/config.json`, but a missing file
-  is explicitly allowed and env vars fully configure the portal. Fill
-  `portal/.env` (from `portal/sample.env`) or export the `PORTAL_*` vars.
-- **Config file:** uncomment the volume line in `portal/docker-compose.yml`
-  to mount it read-only:
+- **Env-only (default):** no file is needed for the settings explicitly
+  forwarded by `portal/docker-compose.yml`. Fill `portal/.env` from
+  `portal/sample.env`. The required application secrets are session secret,
+  encryption key, and gofaxserver admin key; Compose also needs the portal DB
+  password and a bootstrap password for first run.
+- **Mounted JSON config:** uncomment this volume in
+  `portal/docker-compose.yml`:
   ```yaml
   volumes:
     - ./config.json:/etc/gofaxportal/config.json:ro
   ```
-  Env vars still override file values when both are present.
+  This is currently the simplest checked-in way to configure values not
+  forwarded by the Compose environment block, including `inbound_api_key` and
+  `trusted_proxies`. Recognized forwarded env values still take precedence over
+  file values, subject to the Secure-cookie caveat above.
+- **Host binary:** pass `-c /path/to/config.json`, or export supported env vars
+  directly in the process environment. A host process is not affected by the
+  Compose pass-through limitation.
 
-Required either way: session secret, encryption key, admin API key, DB
-credentials, and a bootstrap password for first run:
+Generate independent secrets and back up the encryption key with the portal
+database:
 
 ```bash
 openssl rand -hex 32   # PORTAL_SESSION_SECRET
-openssl rand -hex 32   # PORTAL_ENCRYPTION_KEY (back this up with the DB!)
+openssl rand -hex 32   # PORTAL_ENCRYPTION_KEY
 ```
+
+Losing the encryption key makes sealed service credentials, received faxes,
+prepared documents, and TOTP secrets undecryptable. Replacing it is not a
+rotation procedure for existing ciphertext.
 
 ## Reverse proxy & TLS (Caddy)
 
@@ -503,6 +811,11 @@ delete the fallback `handle` block instead and expose only `/portal/*` —
 clients then continue using direct `:8080` access.
 
 ## Build & run
+
+Host builds use the same toolchain references as the container build: Node 20
+for the frontend and the Go version declared by `portal/go.mod` (currently Go
+1.26). Host-runtime conversion additionally needs Ghostscript and ImageMagick;
+DOC/DOCX needs Gotenberg.
 
 ```bash
 cd portal/frontend && npm install && npm run build   # outputs to internal/web/dist
@@ -553,29 +866,35 @@ GRANT ALL ON SCHEMA public TO gofaxportal;
 After deployment, walk this once against your live gofaxserver:
 
 1. `curl https://<host>/portal/api/health` → `{"status":"ok"}`
-2. Log in with the bootstrap admin → change its password (Admin → Users → Reset PW)
-3. Create an org (Admin → Orgs) — this provisions the gofaxserver tenant + `svc_*` account
-4. Add a number to the org, create a fax user, assign the number to them
+2. Log in with the bootstrap admin → rotate its password through
+   `POST /portal/api/admin/users/{id}/password` (see the bootstrap runbook)
+3. Create an org (Admin → Orgs) — this provisions a new gofaxserver tenant + `svc_*` account
+4. Add a number to the org, create a fax user under Org → Users, and assign
+   the number under Org → Numbers
 5. Log in as the user, send a small test PDF
 6. Watch My Faxes flip `queued → sending → success/failed` — the final
    transition lands instantly via the `portal->` status push (the ~5 s poller
    is the fallback)
 7. Confirm the `email_report` receipt lands in the user's inbox
-8. Send a fax *to* the org's number — it should appear in the user's Inbox
-   (and Admin → Inbound Faxes) and open as a PDF
+8. Send a fax *to* the org's number — it should appear in the user's Inbox and
+   open as a PDF. Admin → Inbound Faxes should show the same item's metadata
+   and upstream attempts, but no admin PDF action
 9. Admin → Orgs → **Reconcile** should report a clean diff
    (`tenant_exists`, `svc_account_ok`, `svc_auth_ok` all true; no drift rows)
 
 ## API surface (session cookie + CSRF)
 
-## Path layout (behind Caddy or direct)
+The complete method/path, payload, response, error, and upstream-proxy
+reference is [PORTAL_API_REFERENCE.md](PORTAL_API_REFERENCE.md).
+
+### Path layout (behind Caddy or direct)
 
 The portal serves everything under the `/portal` prefix so one hostname can
 front both services without breaking existing gofaxserver API clients:
 
 ```
 /portal/*        → portal UI (SPA, Vue)
-/portal/api/*    → portal API (session cookie + CSRF)
+/portal/api/*    → portal API
 /fax/*, /admin/*, /tenant/*, /health → gofaxserver (unchanged)
 ```
 
@@ -583,54 +902,20 @@ Direct access still works too: `http://<host>:8081/portal` (portal) and
 `http://<host>:8080/fax/...` (gofaxserver). Session cookies are scoped with
 `Path=/portal`.
 
-Health: `GET /portal/api/health` (unauthenticated, for monitoring/compose/Caddy
-healthchecks).
+| API group | Authentication and authorization |
+|---|---|
+| Login, health, and public branding | No session; login is rate-limited |
+| TOTP setup/verify | Short-lived pending-auth token from password login, not a session |
+| `/auth/logout`, `/auth/me` | Active portal session; logout requires CSRF |
+| `/me/numbers`, `/faxes`, `/inbox` | `role=user`, active org, and enrolled TOTP when required |
+| `/admin/*` | `role=admin`; mutations require CSRF |
+| `/inbound/{svc_username}`, `/notify/{svc_username}` | gofaxserver callback with active org path and optional shared `X-API-Key`; no session/CSRF |
 
-Auth: `POST /portal/api/auth/login`, `POST /portal/api/auth/logout`, `GET /portal/api/auth/me`.
-TOTP handshake (no session; gated by the pending token returned from login
-when the org requires 2FA): `POST /portal/api/auth/totp/setup`,
-`POST /portal/api/auth/totp/verify`.
-
-Fax users: `GET /portal/api/me/numbers`, `POST /portal/api/faxes` (multipart:
-either `file`,`caller_number`,`callee_number` for one-shot PDF/TIFF, or
-`prepared_id`,`caller_number`,`callee_number` from the prepare flow),
-`GET /portal/api/faxes[?status=]`, `GET /portal/api/faxes/{id}`.
-Prepare flow (conversion + preview): `POST /portal/api/faxes/prepare`
-(multipart: `file`, `fit_mode`, `cover_enabled`, `cover_to`, `cover_from`,
-`cover_subject`, `cover_comments`), `GET /portal/api/faxes/prepare/{id}/preview/{page}`
-(B&W PNG, owner-scoped), `DELETE /portal/api/faxes/prepare/{id}`;
-plus the inbox: `GET /portal/api/inbox`,
-`GET /portal/api/inbox/{id}`, `GET /portal/api/inbox/{id}/file` (decrypted
-PDF, scoped to assigned numbers).
-
-Inbound delivery (gofaxserver → portal, no session):
-`POST /portal/api/inbound/{svc_username}` with optional `X-API-Key`.
-Outbound status push (same auth): `POST /portal/api/notify/{svc_username}`.
-
-Admin (`role=admin`): CRUD under `/portal/api/admin/{orgs,numbers,users,endpoints}`,
-gateway provisioning under `/portal/api/admin/{gateways,gateway-templates}`
-(including `gateways/adopt`, `gateways/unmanaged/{name}`, `gateways/{name}/repair`),
-dialplan rules under `/portal/api/admin/dialplan`,
-`PUT /portal/api/admin/numbers/{id}/assignments`, `GET /portal/api/admin/orgs/{id}/reconcile`,
-`POST /portal/api/admin/orgs/{id}/credentials/rotate`,
-`POST /portal/api/admin/orgs/{id}/notify/resync`,
-`GET /portal/api/admin/faxes/active`, `GET /portal/api/admin/jobs[?org_id=&status=]`,
-`GET /portal/api/admin/fax-results[?tenant_id=&result_type=&success=&origin=&number=&job_uuid=&from=&to=&limit=&offset=]`
-(grouped all-jobs view; `origin=portal|non-portal` filters by intake source,
-portal jobs carry `portal` + `portal_org`/`portal_user` annotations),
-`GET /portal/api/admin/jobs/{id}/live`, `GET /portal/api/admin/inbox[?org_id=]`,
-`GET /portal/api/admin/inbox/{id}/file`, `DELETE /portal/api/admin/inbox/{id}`,
-`POST /portal/api/admin/users/{id}/totp/reset` (2FA recovery),
-`GET /portal/api/admin/audit`.
-
-Branding (whitelabel): public `GET /portal/api/branding` (name, accent color,
-`has_logo`/`has_favicon`, cache-buster `v`), `GET /portal/api/branding/logo`,
-`GET /portal/api/branding/favicon`. Admin: `PUT /portal/api/admin/branding`
-(`{"name", "accent_color"}`), `POST`/`DELETE /portal/api/admin/branding/logo`
-and `/portal/api/admin/branding/favicon` (multipart `file`, raster formats +
-ICO only, max 1 MiB).
-
-Mutating requests require the `X-CSRF-Token` header returned by login/me.
+`GET /portal/api/health` is an unauthenticated static liveness response; it
+does not test database or gofaxserver health. Successful login and
+`GET /auth/me` return the per-session `csrf_token`. Browser mutations require
+that value in `X-CSRF-Token`. Unknown `/portal/api/*` paths return JSON 404,
+never the SPA shell.
 
 ## Branding / whitelabelling
 
@@ -651,6 +936,41 @@ The public endpoints are read-only and cache for 5 minutes; the SPA busts the
 cache with `?v=<updated_at>` after each change, so edits apply immediately.
 All changes are written to the audit log.
 
+## Sessions, CSRF, and request scoping
+
+Password login or TOTP completion creates a random 256-bit session token and a
+separate random CSRF token. Only the session token's SHA-256 hash is stored.
+The browser receives the raw token in `gofaxportal_session`, scoped to
+`Path=/portal`, `HttpOnly`, `SameSite=Lax`, and optionally `Secure`. The SPA
+receives the CSRF token in the login/`auth/me` JSON and sends it as
+`X-CSRF-Token` on POST, PUT, PATCH, and DELETE.
+
+Server-side sessions have a 24-hour lifetime and slide when looked up after
+the halfway point. Logout destroys the current session. Password reset,
+account deactivation, account deletion, and TOTP reset revoke all sessions for
+that user; expired sessions and pending-auth rows are also purged hourly.
+Org deactivation does not need to rely on session revocation because the user
+realm reloads and rejects an inactive org on every request.
+
+Authorization is enforced in Iris middleware, not by hiding Vue navigation:
+
+- `requireAuth` rejects missing/inactive sessions and checks CSRF on mutations.
+- `requireAdminRealm` requires `role=admin`.
+- `requireUserRealm` requires `role=user`, a linked active org, and a current
+  user row marked TOTP-enrolled when the org currently requires it. This blocks
+  pre-existing sessions for users who have not enrolled, but sessions do not
+  carry an MFA-verified marker: an already-enrolled user's password-only
+  session created while 2FA was disabled remains valid if 2FA is re-enabled.
+- Handlers add ownership predicates for jobs, prepared documents, and inbound
+  faxes. A foreign object's ID is generally returned as 404 rather than
+  revealing its existence.
+
+Login and TOTP limits use in-memory sliding windows keyed by client IP and
+username/token; send and prepare limits are per user. Client-IP resolution
+trusts forwarded headers only from configured direct proxy peers. These limits
+are process-local, so a multi-replica deployment would need an external/shared
+limiter to enforce one global budget.
+
 ## Two-factor authentication (TOTP)
 
 2FA is opt-in per organization: **Admin → Orgs → Require 2FA** sets
@@ -670,14 +990,19 @@ stored only as SHA-256; no session cookie is set until the code verifies.
 Secrets are AES-256-GCM sealed at rest under a domain-separated key derived
 from `encryption_key` (`NewTOTPBox`), live only in the portal database, and
 are never exposed to gofaxserver. Codes are standard RFC 6238 (SHA-1, 6
-digits, 30 s period, ±1 period skew). Sessions minted before the toggle was
-flipped are blocked from the user realm (`403 totp_enrollment_required`)
-until the user re-logs in and enrolls.
+digits, 30 s period, ±1 period skew). Sessions belonging to users who are not
+currently enrolled are blocked from the user realm (`403
+totp_enrollment_required`) until they re-login and enroll. Sessions do not
+record whether MFA completed: re-enabling 2FA does not invalidate an
+already-enrolled user's existing password-only session.
 
 Toggling **Disable 2FA** fully bypasses TOTP for the org's users — enrolled
-secrets stay stored, so re-enabling re-enforces them. Recovery when a user
-loses their authenticator: **Admin → Users → Reset 2FA** erases the secret,
-revokes sessions, and forces re-enrollment at next login. Admin accounts
+secrets stay stored. Re-enabling requires those retained secrets on subsequent
+logins and blocks unenrolled users' sessions, but does not invalidate existing
+sessions of already-enrolled users. Recovery when a user loses their
+authenticator: **Admin → Orgs → Manage → Users → Reset 2FA**
+erases the secret, revokes sessions and pending MFA tokens, and forces
+re-enrollment at next login if the org still requires 2FA. Admin accounts
 (`role=admin`) are not covered by org 2FA.
 
 ## Security notes
@@ -738,9 +1063,13 @@ exceptional, and re-run reconcile after them.
 ## Related Documentation
 
 - [INSTALLATION.md](INSTALLATION.md) — Full installation guide (gofaxserver + FreeSWITCH + portal)
+- [PORTAL_USAGE.md](PORTAL_USAGE.md) — Organization onboarding and daily portal usage
+- [DIRECT_TENANTS.md](DIRECT_TENANTS.md) — Direct-integration tenant, gateway, and endpoint onboarding
 - [SETUP.md](SETUP.md) — Step-by-step setup procedure
 - [GATEWAYS.md](GATEWAYS.md) — FreeSWITCH gateway configuration + API-driven provisioning
 - [TENANTS.md](TENANTS.md) — Tenant, endpoint, and notify configuration
 - [API_REFERENCE.md](API_REFERENCE.md) — gofaxserver API the portal proxies
+- [PORTAL_API_REFERENCE.md](PORTAL_API_REFERENCE.md) — Complete portal browser and callback API reference
 - [ARCHITECTURE.md](ARCHITECTURE.md) — System architecture
+- [../sms/docs/ARCHITECTURE.md](../sms/docs/ARCHITECTURE.md) — **Design only:** how this model may influence a future SMS service
 

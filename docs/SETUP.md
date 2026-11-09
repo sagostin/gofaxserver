@@ -2,7 +2,10 @@
 
 This document describes the procedure for adding a new customer/tenant to gofaxserver.
 
-> **Which onboarding guide?** This one is for **direct-integration tenants** —
+> **Which onboarding guide?** This one is the manual/API procedure for
+> **direct-integration tenants**. For the UI-first guide using **Admin →
+> Tenants**, **Gateways**, and **Endpoints**, start with
+> [DIRECT_TENANTS.md](DIRECT_TENANTS.md). The manual flow below covers
 > customers whose on-site systems (MFPs, scripts, fax servers, PBX-adjacent
 > apps) call gofaxserver's REST API directly (`/fax/send`, `/fax/status`)
 > using their own per-tenant username/password (Basic auth), provisioned by an
@@ -479,6 +482,8 @@ The TUI provides a step-by-step wizard for creating tenants, endpoints, and numb
 
 ## Related Documentation
 
+- [DIRECT_TENANTS.md](DIRECT_TENANTS.md) — UI-first direct-integration tenant guide
+- [PORTAL_USAGE.md](PORTAL_USAGE.md) — Portal organization and org-user guide
 - [INSTALLATION.md](INSTALLATION.md) — Full installation guide (prerequisite)
 - [TENANTS.md](TENANTS.md) — Detailed tenant modes and configuration
 - [ARCHITECTURE.md](ARCHITECTURE.md) — System architecture
