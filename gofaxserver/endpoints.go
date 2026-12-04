@@ -102,72 +102,79 @@ type Endpoint struct {
 // todo
 
 // loadEndpoints loads all Endpoint records from the database into the in-memory maps.
+//
+// This is the ONLY writer of the routing maps (TenantEndpoints, NumberEndpoints,
+// Endpoints, UpstreamFsGateways, GatewayEndpointsACL, GatewayACLResolved). The
+// add/update/remove helpers below are DB-only and every caller must follow them
+// with a loadEndpoints() call. Incremental map surgery used to leave the ACL and
+// the by-name index stale, which is what made reprovisioning a gateway require a
+// process restart to take effect.
+//
+// The whole new state is built into locals first — including the DNS resolution,
+// which must not hold s.mu because lookups block — and then swapped in under a
+// single Lock(). That removes the window where GatewayEndpointsACL was new but
+// GatewayACLResolved was still old (hostname ACL entries briefly failing closed).
 func (s *Server) loadEndpoints() error {
 	var endpoints []Endpoint
 	if err := s.DB.Find(&endpoints).Error; err != nil {
 		return fmt.Errorf("failed to load endpoints: %w", err)
 	}
 
-	s.mu.Lock()
+	// Snapshot the tenant-number ID -> number mapping. Number-scoped endpoints
+	// resolve their key through it, so it must be current: callers that change
+	// tenant numbers must reload numbers BEFORE endpoints (see ReloadData).
+	s.mu.RLock()
+	numberByID := make(map[uint]string, len(s.TenantNumbers))
+	for _, tn := range s.TenantNumbers {
+		numberByID[tn.ID] = tn.Number
+	}
+	s.mu.RUnlock()
 
-	// Reset the endpoint maps.
-	s.TenantEndpoints = make(map[uint][]*Endpoint)
-	s.NumberEndpoints = make(map[string][]*Endpoint)
-	s.Endpoints = make(map[string]*Endpoint)
-	s.UpstreamFsGateways = make([]string, 0)
-	s.GatewayEndpointsACL = []string{}
+	tenantEndpoints := make(map[uint][]*Endpoint)
+	numberEndpoints := make(map[string][]*Endpoint)
+	byID := make(map[uint]*Endpoint, len(endpoints))
+	acl := make([]string, 0, len(endpoints))
+	upstreams := make([]string, 0)
+	seenUpstream := make(map[string]bool)
+	var dropped []Endpoint
 
-	// Process each endpoint and place it in the proper map.
-	for _, ep := range endpoints {
-		// add to general endpoint map with TYPE/ENDPOINT
-		s.Endpoints[ep.Type+"/"+ep.Endpoint] = &ep
+	for i := range endpoints {
+		ep := endpoints[i] // per-iteration copy; &ep is safe (Go 1.22+ loop vars)
+		byID[ep.ID] = &ep
 
-		epCopy := ep // create a copy for taking a pointer
-		switch epCopy.EndpointType {
-		case "gateway":
-			// add any endpoints with type of gateway to the ACL list for allowed FS calls
-			s.GatewayEndpointsACL = append(s.GatewayEndpointsACL, ep.Endpoint)
+		if ep.EndpointType == "gateway" {
+			// Gateway endpoints define the inbound ACL, regardless of scope —
+			// including number-scoped ones whose number failed to resolve below.
+			acl = append(acl, ep.Endpoint)
 		}
 
-		switch epCopy.Type {
+		switch ep.Type {
 		case "global":
-			switch epCopy.EndpointType {
-			case "gateway":
-				s.UpstreamFsGateways = append(s.UpstreamFsGateways, strings.Split(ep.Endpoint, ":")[0])
-			}
-		case "tenant":
-			s.TenantEndpoints[epCopy.TypeID] = append(s.TenantEndpoints[epCopy.TypeID], &epCopy)
-		case "number":
-			// Find the phone number corresponding to this tenant number ID.
-			var numberStr string
-			for _, tn := range s.TenantNumbers {
-				if tn.ID == epCopy.TypeID {
-					numberStr = tn.Number
-					break
+			if ep.EndpointType == "gateway" {
+				// Dedupe: several global endpoints may alias one gateway, and a
+				// repeated name would be dialed twice in the failover dialstring.
+				gwName := strings.Split(ep.Endpoint, ":")[0]
+				if !seenUpstream[gwName] {
+					seenUpstream[gwName] = true
+					upstreams = append(upstreams, gwName)
 				}
 			}
-			if numberStr == "" {
-				// Optionally log a warning if a tenant number isn’t found.
-				s.LogManager.SendLog(s.LogManager.BuildLog(
-					"Endpoint.Load",
-					fmt.Sprintf("tenant number with id %d not found for endpoint id %d", epCopy.TypeID, epCopy.ID),
-					logrus.WarnLevel,
-					nil,
-				))
+		case "tenant":
+			tenantEndpoints[ep.TypeID] = append(tenantEndpoints[ep.TypeID], &ep)
+		case "number":
+			numberStr, ok := numberByID[ep.TypeID]
+			if !ok {
+				dropped = append(dropped, ep)
 				continue
 			}
-			s.NumberEndpoints[numberStr] = append(s.NumberEndpoints[numberStr], &epCopy)
-		default:
-			// Optionally handle other endpoint types (e.g. "global") if needed.
+			numberEndpoints[numberStr] = append(numberEndpoints[numberStr], &ep)
 		}
 	}
-	aclEntries := append([]string(nil), s.GatewayEndpointsACL...)
-	s.mu.Unlock()
 
 	// Resolve hostname-valued ACL entries outside the lock — DNS lookups may
 	// block and must not stall inbound call handling. Entries that fail to
 	// resolve here fail closed (no IPs) until the gateway monitor re-resolves.
-	resolved, failures := resolveGatewayACLs(aclEntries)
+	resolved, failures := resolveGatewayACLs(acl)
 	for entry, err := range failures {
 		s.LogManager.SendLog(s.LogManager.BuildLog(
 			"Endpoint.Load",
@@ -176,9 +183,26 @@ func (s *Server) loadEndpoints() error {
 			map[string]interface{}{"endpoint": entry},
 		))
 	}
+
+	// Single atomic swap — readers never observe a half-updated routing state.
 	s.mu.Lock()
+	s.TenantEndpoints = tenantEndpoints
+	s.NumberEndpoints = numberEndpoints
+	s.Endpoints = byID
+	s.GatewayEndpointsACL = acl
 	s.GatewayACLResolved = resolved
+	s.UpstreamFsGateways = upstreams
 	s.mu.Unlock()
+
+	for _, ep := range dropped {
+		s.LogManager.SendLog(s.LogManager.BuildLog(
+			"Endpoint.Load",
+			fmt.Sprintf("number-scoped endpoint %d dropped: tenant number id %d is not loaded (reload tenant numbers, then endpoints)",
+				ep.ID, ep.TypeID),
+			logrus.WarnLevel,
+			map[string]interface{}{"endpoint_id": ep.ID, "type_id": ep.TypeID, "endpoint": ep.Endpoint},
+		))
+	}
 
 	// Endpoint changes may legitimize a previously banned source IP (e.g. a
 	// customer's PBX was added after it tripped the brute-force sentry).
@@ -195,180 +219,79 @@ func (s *Server) reconcileBans() {
 	}
 }
 
-// addEndpointToDB persists a new endpoint to the database and then adds it to the in-memory map.
+// validateEndpointScope checks an endpoint's scope against the DATABASE rather
+// than the in-memory maps, so validation does not depend on reload ordering and
+// cannot be fooled by a stale TenantNumbers map.
+func (s *Server) validateEndpointScope(endpoint *Endpoint) error {
+	switch endpoint.Type {
+	case "global":
+		return nil
+	case "tenant":
+		var n int64
+		if err := s.DB.Model(&Tenant{}).Where("id = ?", endpoint.TypeID).Count(&n).Error; err != nil {
+			return fmt.Errorf("failed to validate tenant scope: %w", err)
+		}
+		if n == 0 {
+			return fmt.Errorf("tenant with id %d not found", endpoint.TypeID)
+		}
+		return nil
+	case "number":
+		var n int64
+		if err := s.DB.Model(&TenantNumber{}).Where("id = ?", endpoint.TypeID).Count(&n).Error; err != nil {
+			return fmt.Errorf("failed to validate number scope: %w", err)
+		}
+		if n == 0 {
+			return fmt.Errorf("tenant number with id %d not found", endpoint.TypeID)
+		}
+		return nil
+	default:
+		return fmt.Errorf("unknown endpoint type: %s", endpoint.Type)
+	}
+}
+
+// addEndpointToDB persists a new endpoint to the database.
+//
+// DB-only by design: the in-memory routing maps are rebuilt exclusively by
+// loadEndpoints(), which every caller must invoke afterwards. Incremental map
+// updates used to skip GatewayEndpointsACL and GatewayACLResolved entirely, so
+// a newly created gateway endpoint stayed invisible to inbound ACL checks (and
+// a renamed one kept its old ACL entry) until something else forced a reload.
 func (s *Server) addEndpointToDB(endpoint *Endpoint) error {
-	// Persist the endpoint to the database.
+	if err := s.validateEndpointScope(endpoint); err != nil {
+		return err
+	}
 	if err := s.DB.Create(endpoint).Error; err != nil {
 		return fmt.Errorf("failed to add endpoint to database: %w", err)
 	}
-
-	// Add the endpoint to the in-memory map.
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	switch endpoint.Type {
-	case "tenant":
-		s.TenantEndpoints[endpoint.TypeID] = append(s.TenantEndpoints[endpoint.TypeID], endpoint)
-	case "number":
-		// Find the tenant number's phone string.
-		var numberStr string
-		for _, tn := range s.TenantNumbers {
-			if tn.ID == endpoint.TypeID {
-				numberStr = tn.Number
-				break
-			}
-		}
-		if numberStr == "" {
-			return fmt.Errorf("tenant number with id %d not found", endpoint.TypeID)
-		}
-		s.NumberEndpoints[numberStr] = append(s.NumberEndpoints[numberStr], endpoint)
-	case "global":
-		// Global endpoints represent upstream carrier gateways shared across all tenants.
-		// type_id is unused (0); only the gateway name (Endpoint) matters for routing.
-		if endpoint.EndpointType == "gateway" {
-			gwName := strings.Split(endpoint.Endpoint, ":")[0]
-			s.UpstreamFsGateways = append(s.UpstreamFsGateways, gwName)
-		}
-		s.Endpoints[endpoint.Type+"/"+endpoint.Endpoint] = endpoint
-	default:
-		return fmt.Errorf("unknown endpoint type: %s", endpoint.Type)
-	}
 	return nil
 }
 
-// removeEndpointFromDB deletes an endpoint from the database and removes it from the in-memory maps.
+// removeEndpointFromDB deletes an endpoint row. DB-only — see addEndpointToDB.
+//
+// Removing an endpoint used to surgically splice it out of the scope maps and
+// return early, which left the by-name index holding the deleted row and could
+// drop a gateway from UpstreamFsGateways while other global endpoints still
+// referenced it. A full reload rebuilds both from scratch instead.
 func (s *Server) removeEndpointFromDB(endpointID uint) error {
-	// Delete the endpoint from the database.
 	if err := s.DB.Delete(&Endpoint{}, endpointID).Error; err != nil {
 		return fmt.Errorf("failed to delete endpoint from database: %w", err)
 	}
-	// Remove it from the in-memory maps.
-	return s.removeEndpoint(endpointID)
+	return nil
 }
 
-// updateEndpoint updates an existing endpoint in the database and then refreshes it in the in-memory maps.
+// updateEndpoint saves an endpoint row. DB-only — see addEndpointToDB.
+//
+// Scope is validated against the database, so a number-scoped endpoint can be
+// updated even when its tenant number is not yet in memory; loadEndpoints
+// resolves it on the following reload.
 func (s *Server) updateEndpoint(endpoint *Endpoint) error {
-	// Save the updated endpoint to the database.
+	if err := s.validateEndpointScope(endpoint); err != nil {
+		return err
+	}
 	if err := s.DB.Save(endpoint).Error; err != nil {
 		return fmt.Errorf("failed to update endpoint in database: %w", err)
 	}
-
-	// Remove the existing endpoint from the in-memory maps.
-	if err := s.removeEndpoint(endpoint.ID); err != nil {
-		return fmt.Errorf("failed to remove old endpoint from memory: %w", err)
-	}
-
-	// Add the updated endpoint back into the in-memory maps.
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	switch endpoint.Type {
-	case "tenant":
-		s.TenantEndpoints[endpoint.TypeID] = append(s.TenantEndpoints[endpoint.TypeID], endpoint)
-	case "number":
-		var numberStr string
-		for _, tn := range s.TenantNumbers {
-			if tn.ID == endpoint.TypeID {
-				numberStr = tn.Number
-				break
-			}
-		}
-		if numberStr == "" {
-			return fmt.Errorf("tenant number with id %d not found", endpoint.TypeID)
-		}
-		s.NumberEndpoints[numberStr] = append(s.NumberEndpoints[numberStr], endpoint)
-	case "global":
-		if endpoint.EndpointType == "gateway" {
-			gwName := strings.Split(endpoint.Endpoint, ":")[0]
-			s.UpstreamFsGateways = append(s.UpstreamFsGateways, gwName)
-		}
-		s.Endpoints[endpoint.Type+"/"+endpoint.Endpoint] = endpoint
-	default:
-		return fmt.Errorf("unknown endpoint type: %s", endpoint.Type)
-	}
 	return nil
-}
-
-// addEndpoint adds a new endpoint. Depending on endpoint.Type, it is stored under the tenant or the number.
-func (s *Server) addEndpoint(endpoint *Endpoint) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	switch endpoint.Type {
-	case "tenant":
-		// For tenant endpoints, TypeID is the tenant's ID.
-		s.TenantEndpoints[endpoint.TypeID] = append(s.TenantEndpoints[endpoint.TypeID], endpoint)
-	case "number":
-		// For number endpoints, we must first find the tenant number using the TenantNumber ID.
-		var numberStr string
-		for _, tn := range s.TenantNumbers {
-			if tn.ID == endpoint.TypeID {
-				numberStr = tn.Number
-				break
-			}
-		}
-		if numberStr == "" {
-			return fmt.Errorf("tenant number with id %d not found", endpoint.TypeID)
-		}
-		s.NumberEndpoints[numberStr] = append(s.NumberEndpoints[numberStr], endpoint)
-	case "global":
-		if endpoint.EndpointType == "gateway" {
-			gwName := strings.Split(endpoint.Endpoint, ":")[0]
-			s.UpstreamFsGateways = append(s.UpstreamFsGateways, gwName)
-		}
-		s.Endpoints[endpoint.Type+"/"+endpoint.Endpoint] = endpoint
-	default:
-		return fmt.Errorf("unknown endpoint type: %s", endpoint.Type)
-	}
-	return nil
-}
-
-// removeEndpoint removes an endpoint by its ID. This function scans both maps.
-func (s *Server) removeEndpoint(endpointID uint) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	// Remove from tenant endpoints.
-	for tenantID, endpoints := range s.TenantEndpoints {
-		for i, ep := range endpoints {
-			if ep.ID == endpointID {
-				s.TenantEndpoints[tenantID] = append(endpoints[:i], endpoints[i+1:]...)
-				return nil
-			}
-		}
-	}
-
-	// Remove from number endpoints.
-	for numberStr, endpoints := range s.NumberEndpoints {
-		for i, ep := range endpoints {
-			if ep.ID == endpointID {
-				s.NumberEndpoints[numberStr] = append(endpoints[:i], endpoints[i+1:]...)
-				return nil
-			}
-		}
-	}
-
-	// Remove from global endpoints (UpstreamFsGateways + Endpoints map).
-	for i, gwName := range s.UpstreamFsGateways {
-		// Find the matching endpoint by its gateway-name prefix.
-		matched := false
-		for _, ep := range s.Endpoints {
-			if ep.ID == endpointID && ep.Type == "global" && strings.HasPrefix(ep.Endpoint, gwName+":") || (ep.ID == endpointID && ep.Type == "global" && ep.Endpoint == gwName) {
-				matched = true
-				break
-			}
-		}
-		if matched {
-			s.UpstreamFsGateways = append(s.UpstreamFsGateways[:i], s.UpstreamFsGateways[i+1:]...)
-			break
-		}
-	}
-	for k, ep := range s.Endpoints {
-		if ep.ID == endpointID {
-			delete(s.Endpoints, k)
-			return nil
-		}
-	}
-
-	return fmt.Errorf("endpoint with id %d not found", endpointID)
 }
 
 func (s *Server) fsGatewayACL(ip string) (string, error) {
@@ -404,27 +327,53 @@ func (s *Server) fsGatewayACL(ip string) (string, error) {
 	return "", errors.New("unable to find matching gateway from sending IP")
 }
 
+// Upstreams returns a snapshot of the upstream FreeSWITCH gateway names.
+//
+// Every caller must read UpstreamFsGateways through this accessor: loadEndpoints
+// replaces the slice under s.mu.Lock(), so unlocked reads race with a reload and
+// can observe a torn or stale list (and concurrent map/slice access is a data
+// race the race detector flags).
+func (s *Server) Upstreams() []string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return append([]string(nil), s.UpstreamFsGateways...)
+}
+
 // getEndpointByName gets the endpoint by given endpoint name - eg. pbx_test
 //
 // Multiple endpoints can route onto the same gateway (gateway alias
 // endpoints), so exact gateway-name matches (the part before ":") are
 // preferred over the legacy substring match; the substring pass remains as a
-// fallback for callers passing partial names. With several exact matches the
-// choice is arbitrary — aliases of one gateway are dialstring-identical, and
-// per-number bridge decisions use checkForBridge, not this function.
+// fallback for callers passing partial names. Ties are broken by lowest
+// endpoint ID so the result is deterministic — map iteration order is not, and
+// an arbitrary pick made alias behaviour differ between calls.
+//
+// Reads s.Endpoints under RLock: loadEndpoints swaps the whole map, and an
+// unlocked iteration here could otherwise return a deleted endpoint or race.
 func (s *Server) getEndpointByName(name string) (*Endpoint, error) {
-	var substringHit *Endpoint
-	for epName, ep := range s.Endpoints {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	var exact, substring *Endpoint
+	for _, ep := range s.Endpoints {
 		gwName, _, _ := strings.Cut(ep.Endpoint, ":")
 		if gwName == name {
-			return ep, nil
+			if exact == nil || ep.ID < exact.ID {
+				exact = ep
+			}
+			continue
 		}
-		if substringHit == nil && strings.Contains(epName, name) {
-			substringHit = ep
+		if strings.Contains(ep.Type+"/"+ep.Endpoint, name) {
+			if substring == nil || ep.ID < substring.ID {
+				substring = ep
+			}
 		}
 	}
-	if substringHit != nil {
-		return substringHit, nil
+	if exact != nil {
+		return exact, nil
+	}
+	if substring != nil {
+		return substring, nil
 	}
 
 	return nil, errors.New("unable to find endpoint by name")

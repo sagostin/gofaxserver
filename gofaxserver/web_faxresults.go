@@ -255,8 +255,20 @@ func deriveGroup(id uuid.UUID, legs []FaxJobResult) FaxResultGroup {
 	}
 	g.Success = primary.Success
 	g.Status = primary.Status
-	g.TransferredPages = primary.TransferredPages
-	g.TotalPages = primary.TotalPages
+	// Pages are metadata, not an outcome: take the max across every leg rather
+	// than only the primary one. A job whose attempts never connected has
+	// zero pages on its transmission legs, while the submission leg carries the
+	// document total recorded at intake — reading only the primary leg made the
+	// All Jobs view report 0 pages for such jobs. This mirrors the portal
+	// poller's decide(), which already takes the max across non-notify rows.
+	for _, l := range legs {
+		if l.TransferredPages > g.TransferredPages {
+			g.TransferredPages = l.TransferredPages
+		}
+		if l.TotalPages > g.TotalPages {
+			g.TotalPages = l.TotalPages
+		}
+	}
 	if primary.ResultType == "submission" {
 		// Intake-only job (queued/in-flight): the submission lifecycle state
 		// is not a fax outcome. Present the intake state ("queued" /

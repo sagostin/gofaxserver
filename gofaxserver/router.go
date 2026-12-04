@@ -82,7 +82,7 @@ func (r *Router) routeFax(fax *FaxJob) {
 	}
 
 	// Upstreams snapshot for logs
-	upstreams := append([]string(nil), r.server.UpstreamFsGateways...)
+	upstreams := r.server.Upstreams()
 
 	// High-level routing start log (INFO)
 	r.server.LogManager.SendLog(
@@ -120,7 +120,7 @@ func (r *Router) routeFax(fax *FaxJob) {
 	// --- Source-type specific short-circuit (e.g., came from a trusted upstream gateway)
 	switch fax.SourceInfo.SourceType {
 	case "gateway":
-		if contains(r.server.UpstreamFsGateways, fax.SourceInfo.Source) {
+		if contains(upstreams, fax.SourceInfo.Source) {
 			endpoints, err := r.server.getEndpointsForNumber(dstNum)
 			if err != nil {
 				r.server.LogManager.SendLog(
@@ -300,8 +300,8 @@ func (r *Router) detectAndRouteToBridge(dstNumber string, srcNumber string, srcG
 	// Helper function to check a given number’s endpoints for a single bridge-enabled gateway
 
 	// Only attempt bridging if the call came in via an upstream Freeswitch gateway
-	if contains(r.server.UpstreamFsGateways, srcGateway) {
-		//logrus.Printf("upstreams: %v", r.server.UpstreamFsGateways)
+	if contains(r.server.Upstreams(), srcGateway) {
+		//logrus.Printf("upstreams: %v", r.server.Upstreams())
 		// if the upstream gateways contains the src gateway, then we want to check if the destination number has an endpoint
 		// if the destination has an endpoint, and it has bridge mode enabled, then continue
 

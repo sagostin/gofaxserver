@@ -73,13 +73,26 @@ type PortalStatusPayload struct {
 }
 
 // buildPortalStatusPayload collapses all per-attempt results into one final
-// outcome. For inbound jobs the pre-queue call-outcome leg (the reception /
-// bridged call, stamped by snapshotCallOutcome) is authoritative: a partial
-// reception that delivered successfully to endpoints still reports FAILED —
-// delivery legs describe document transport, not the fax call itself. For
-// outbound jobs (no call-outcome leg) the successful attempt wins if there
-// is one, otherwise the latest attempt describes the failure. Pages
-// (transferred and total) are the max across attempts.
+// outcome.
+//
+// Which leg decides the outcome, in precedence order:
+//
+//  1. The pre-queue CALL leg (reception / bridge). For inbound jobs this is
+//     authoritative: a partial reception that delivered successfully to
+//     endpoints still reports FAILED, because delivery legs describe document
+//     transport, not the fax call itself.
+//  2. A TRANSMISSION leg (gateway), preferring a successful one. For outbound
+//     jobs this is authoritative: a fax that never went out must not read as
+//     succeeded merely because a copy reached a portal/webhook/email endpoint.
+//  3. Any successful attempt, else the latest attempt — the delivery-only case.
+//
+// Pages (transferred and total) are the max across attempts, falling back to
+// the document total recorded on the job at intake. The intake count lives on
+// the job's placeholder result, which never appears in Results, so without the
+// fallback an outbound job whose calls never connected reported "0 pages".
+//
+// StartTs/EndTs span the whole job (min start, max end) rather than only the
+// chosen attempt's window, which on a retried job was just the last retry.
 func (nfr *NotifyFaxResults) buildPortalStatusPayload() PortalStatusPayload {
 	p := PortalStatusPayload{
 		AllAttemptsFailed: nfr.AllAttemptsFailed,
@@ -92,6 +105,8 @@ func (nfr *NotifyFaxResults) buildPortalStatusPayload() PortalStatusPayload {
 	}
 
 	var callJob, successJob, lastJob *FaxJob
+	var txSuccess, txLast *FaxJob
+
 	for _, job := range nfr.Results {
 		if job == nil || job.Result == nil {
 			continue
@@ -102,15 +117,35 @@ func (nfr *NotifyFaxResults) buildPortalStatusPayload() PortalStatusPayload {
 		if job.Result.TotalPages > p.TotalPages {
 			p.TotalPages = job.Result.TotalPages
 		}
-		// The call-outcome snapshot carries a synthetic endpoint purely
-		// for the report's type column ("reception" / "bridge") — see
-		// snapshotCallOutcome in queue.go.
-		if callJob == nil && len(job.Endpoints) > 0 {
-			switch job.Endpoints[0].EndpointType {
-			case "reception", "bridge":
+		// Job span, not just the chosen attempt's window.
+		if !job.Result.StartTs.IsZero() && (p.StartTs.IsZero() || job.Result.StartTs.Before(p.StartTs)) {
+			p.StartTs = job.Result.StartTs
+		}
+		if job.Result.EndTs.After(p.EndTs) {
+			p.EndTs = job.Result.EndTs
+		}
+
+		// Classify the leg by its endpoint kind. The call-outcome snapshot
+		// carries a synthetic endpoint purely for the report's type column
+		// ("reception" / "bridge") — see snapshotCallOutcome in queue.go.
+		epKind := ""
+		if len(job.Endpoints) > 0 && job.Endpoints[0] != nil {
+			epKind = job.Endpoints[0].EndpointType
+		}
+		switch epKind {
+		case "reception", "bridge":
+			if callJob == nil {
 				callJob = job
 			}
+		case "gateway":
+			if txLast == nil || job.Result.EndTs.After(txLast.Result.EndTs) {
+				txLast = job
+			}
+			if job.Result.Success && txSuccess == nil {
+				txSuccess = job
+			}
 		}
+
 		if job.Result.Success && successJob == nil {
 			successJob = job
 		}
@@ -119,20 +154,44 @@ func (nfr *NotifyFaxResults) buildPortalStatusPayload() PortalStatusPayload {
 		}
 	}
 
+	txJob := txSuccess
+	if txJob == nil {
+		txJob = txLast
+	}
+
 	chosen := lastJob
 	if successJob != nil {
 		chosen = successJob
 	}
+	if txJob != nil {
+		chosen = txJob
+	}
 	if callJob != nil {
 		chosen = callJob
 	}
+
 	if chosen != nil {
 		p.Success = chosen.Result.Success
 		p.ResultText = chosen.Result.ResultText
 		p.HangupCause = chosen.Result.HangupCause
-		p.StartTs = chosen.Result.StartTs
-		p.EndTs = chosen.Result.EndTs
+		// A failed attempt with neither a result text nor a hangup cause has
+		// nothing for the email to show, which surfaced as "FAILED (unknown
+		// error)". The job's per-attempt Status carries the real reason
+		// (e.g. "send error", "status 502"), so fall back to it before
+		// resorting to the generic unknown-error text.
+		if p.ResultText == "" && p.HangupCause == "" {
+			p.ResultText = chosen.Status
+		}
 	}
+
+	// Fall back to the document total recorded at intake. It rides the job's
+	// placeholder result (see handleDocumentUpload), which is never snapshotted
+	// into Results, so an outbound job whose every attempt failed to connect
+	// would otherwise report zero pages despite having a known page count.
+	if p.TotalPages == 0 && nfr.FaxJob != nil && nfr.FaxJob.Result != nil {
+		p.TotalPages = nfr.FaxJob.Result.TotalPages
+	}
+
 	return p
 }
 
@@ -254,9 +313,23 @@ func (nfr *NotifyFaxResults) emailSubjectBody(kind string) (subject, body string
 	return subject, b.String()
 }
 
+// GenerateFaxResultsPDF writes the results report to the default per-job path
+// (<temp_dir>/notify_<jobUUID>.pdf) and returns it.
 func (nfr *NotifyFaxResults) GenerateFaxResultsPDF() (string, error) {
-	// Construct output path using the FaxJob UUID.
-	outputPath := filepath.Join(gofaxlib.Config.Faxing.TempDir, fmt.Sprintf("notify_%s.pdf", nfr.FaxJob.UUID.String()))
+	return nfr.GenerateFaxResultsPDFTo("")
+}
+
+// GenerateFaxResultsPDFTo writes the results report, returning its path. An
+// empty outputPath uses the default per-job path.
+//
+// The explicit path exists for callers that may run concurrently for the same
+// job — email ENDPOINT delivery generates one report per attempt, and the
+// default path is fixed per job, so parallel attempts would otherwise clobber
+// each other's file.
+func (nfr *NotifyFaxResults) GenerateFaxResultsPDFTo(outputPath string) (string, error) {
+	if outputPath == "" {
+		outputPath = filepath.Join(gofaxlib.Config.Faxing.TempDir, fmt.Sprintf("notify_%s.pdf", nfr.FaxJob.UUID.String()))
+	}
 
 	// Create a new A4 portrait PDF document.
 	pdf := fpdf.New("P", "mm", "A4", "")

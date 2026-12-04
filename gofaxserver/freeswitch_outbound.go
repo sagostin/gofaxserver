@@ -257,7 +257,11 @@ StatusLoop:
 			))
 		} else {
 			faxjob.Result = result
-			err = errors.New("faxing failed")
+			if status != "" {
+				err = fmt.Errorf("faxing failed: %s", status)
+			} else {
+				err = errors.New("faxing failed")
+			}
 
 			e.server.LogManager.SendLog(e.server.LogManager.BuildLog(
 				"FreeSwitch.SendFax",
@@ -284,9 +288,16 @@ StatusLoop:
 			))
 		}
 	} else {
-		// No result object – treat as call failure and retry
+		// No result object – treat as call failure and retry. Carry the
+		// underlying status into err so the persisted leg — and the notify
+		// email built from it — shows why, instead of a bare "call failed"
+		// that renders as "FAILED (unknown error)".
 		returned = SendRetry
-		err = errors.New("call failed")
+		if status != "" {
+			err = fmt.Errorf("call failed: %s", status)
+		} else {
+			err = errors.New("call failed")
+		}
 
 		e.server.LogManager.SendLog(e.server.LogManager.BuildLog(
 			"FreeSwitch.SendFax",
@@ -542,7 +553,7 @@ func (t *eventClient) start() {
 		for _, ep := range t.faxjob.Endpoints {
 			// Extract gateway name from endpoint (format: "gateway:ip" or just "gateway")
 			gwName := strings.Split(ep.Endpoint, ":")[0]
-			for _, upstream := range t.server.UpstreamFsGateways {
+			for _, upstream := range t.server.Upstreams() {
 				if strings.EqualFold(gwName, upstream) {
 					isUpstreamCall = true
 					break

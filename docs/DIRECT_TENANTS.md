@@ -213,15 +213,31 @@ Open **Admin → Configure → Endpoints** for additional routing rows, or use
 | **Scope source** | Select **direct** so IDs refer to gofaxserver tenant/number rows |
 | **Type** | `tenant`, `number`, or `global` scope |
 | **Type ID/target** | Tenant ID, tenant-number database ID, or `0` for global. The UI resolves the appropriate target |
-| **Endpoint type** | `gateway` or `webhook` for direct delivery; `portal` is reserved for portal-org delivery |
-| **Endpoint** | Gateway `name:IP-or-hostname` or webhook URL |
-| **Priority** | Preference/failover order within the same endpoint type |
+| **Endpoint type** | `gateway`, `webhook`, `email`, or `portal` |
+| **Endpoint** | Gateway `name:IP-or-hostname`, webhook URL, or `;`/`,`-separated email addresses |
+| **Priority** | Preference/failover order, compared ACROSS endpoint types (lower = preferred) |
 | **Bridge** | Whether this gateway endpoint uses bridge/transcoding behavior |
 
-The routing model and endpoint form also accept `endpoint_type=email`, but the
-current queue has no email delivery worker. Do not rely on an `email` endpoint
-for delivery. Use `email_report`, `email_full`, or `email_full_failure` notify
-rules for email instead.
+`endpoint_type=email` delivers the fax by email (results report PDF **plus** the
+full fax PDF) as a first-class delivery endpoint. Because priorities are
+compared across endpoint types, an email endpoint can act as a failover step:
+
+| Endpoints | Behaviour |
+|---|---|
+| `gateway@0`, `gateway@1`, `email@2` | Email fires only after both gateways rejected |
+| `email@0`, `email@1` | Primary, then secondary on failure |
+| `email@0`, `email@0` | Both fire |
+
+Every endpoint at a priority level is attempted; the ladder escalates only when
+the whole level failed. Email endpoint delivery is deliberately single-attempt
+(no retry) — SMTP cannot distinguish a pre-`DATA` connection failure from a
+post-`DATA` timeout, so retrying risks sending a duplicate fax.
+
+Each attempt is recorded as a `delivery` leg with `endpoint_type=email` and the
+endpoint's ID, so it appears in the portal job trace alongside call legs.
+
+Notify rules (`email_report`, `email_full`, `email_full_failure`) remain the
+"always notify at the end" mechanism and are independent of email endpoints.
 
 ### Endpoint-first: create the endpoint, then provision it from Gateways
 

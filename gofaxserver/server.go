@@ -50,9 +50,14 @@ type Server struct {
 	// Endpoints assigned directly to a tenant (keyed by tenant ID).
 	TenantEndpoints map[uint][]*Endpoint `json:"tenant_endpoints,omitempty"`
 	// Endpoints assigned to a specific number (keyed by the phone number string).
-	NumberEndpoints     map[string][]*Endpoint `json:"number_endpoints,omitempty"`
-	Endpoints           map[string]*Endpoint
-	GatewayEndpointsACL []string `json:"gateway_endpoint_acl,omitempty"` // allowed source IPs/hosts for SIP trunks
+	NumberEndpoints map[string][]*Endpoint `json:"number_endpoints,omitempty"`
+	// Endpoints indexes every endpoint by ID. Keying by "type/value" used to
+	// make two rows with the same scope and value silently overwrite each
+	// other, so a reprovisioned gateway (which can leave a retained endpoint
+	// behind) could shadow the live one and getEndpointByName returned an
+	// arbitrary row. Guarded by mu; written only by loadEndpoints.
+	Endpoints           map[uint]*Endpoint `json:"endpoints,omitempty"`
+	GatewayEndpointsACL []string           `json:"gateway_endpoint_acl,omitempty"` // allowed source IPs/hosts for SIP trunks
 	// GatewayACLResolved maps hostname-valued GatewayEndpointsACL entries to
 	// their last successfully resolved IPs. Populated by loadEndpoints and
 	// refreshed by the gateway monitor so far-end IP changes are picked up
@@ -60,6 +65,9 @@ type Server struct {
 	GatewayACLResolved map[string][]string `json:"gateway_acl_resolved,omitempty"`
 	UpstreamFsGateways []string            `json:"upstream_fs_gateways"` // upstream gateway names defined in the global endpoints config/DB
 	FaxTracker         *FaxTracker         `json:"fax_tracker,omitempty"`
+	// Drain gates new calls during maintenance while letting in-flight calls
+	// complete. See drain.go.
+	Drain *DrainState `json:"drain,omitempty"`
 	// IPSentry is the SIP brute-force sentry (dynamic IP banning). Nil when
 	// disabled via the security config section.
 	IPSentry *IPSentry `json:"ip_sentry,omitempty"`
@@ -89,6 +97,7 @@ func NewServer() *Server {
 		TenantEndpoints: make(map[uint][]*Endpoint),
 		NumberEndpoints: make(map[string][]*Endpoint),
 		pairStates:      make(map[string]*FaxPairState),
+		Drain:           NewDrainState(),
 	}
 }
 
@@ -381,13 +390,17 @@ func loadDialplan() *DialplanManager {
 	return NewDialplanManager(rules)
 }
 
-// ReloadData reloads endpoints, tenants, and tenant users from the database,
-// updating the in-memory maps. In "db" dialplan mode it also hot-reloads the
-// transformation rules.
+// ReloadData reloads tenants, numbers, endpoints, dialplan and fax policies
+// from the database, updating the in-memory state.
+//
+// ORDER MATTERS: tenants and numbers are reloaded BEFORE endpoints.
+// loadEndpoints resolves number-scoped endpoints to their phone-number key by
+// scanning s.TenantNumbers, and drops (with only a warning) any endpoint whose
+// tenant number is not in memory yet. Reloading endpoints first meant a number
+// added since the last reload lost every one of its number-scoped endpoints
+// until a SECOND reload — which is why gateway/endpoint changes could appear
+// not to take effect.
 func (s *Server) ReloadData() error {
-	if err := s.loadEndpoints(); err != nil {
-		return fmt.Errorf("failed to reload endpoints: %w", err)
-	}
 	if err := s.reloadTenantsAndNumbers(); err != nil {
 		return fmt.Errorf("failed to reload tenants: %w", err)
 	}
@@ -396,6 +409,10 @@ func (s *Server) ReloadData() error {
 	}
 	if err := s.reloadFaxPolicies(); err != nil {
 		return fmt.Errorf("failed to reload fax policies: %w", err)
+	}
+	// Endpoints last: they depend on the tenant/number maps built above.
+	if err := s.loadEndpoints(); err != nil {
+		return fmt.Errorf("failed to reload endpoints: %w", err)
 	}
 	return nil
 }

@@ -191,6 +191,14 @@ func (s *Server) BuildApp() *iris.Application {
 	// FreeSWITCH profile control.
 	admin.Post("/freeswitch/rescan", s.adminRescanFSProfile)
 	admin.Post("/freeswitch/profile/restart", s.adminRestartFSProfile)
+	// Rescan FreeSWITCH AND rebuild upstream in-memory routing. Safe — drops
+	// no calls. Use this instead of a profile restart after routing changes.
+	admin.Post("/freeswitch/resync", s.adminResyncRouting)
+
+	// Maintenance drain: refuse new calls, let in-flight calls finish.
+	admin.Get("/drain", s.adminDrainStatus)
+	admin.Post("/drain", s.adminStartDrain)
+	admin.Post("/drain/release", s.adminReleaseDrain)
 
 	// SIP brute-force sentry (upstream gofaxserver feature; no local mirror).
 	admin.Get("/security/status", s.adminSecurityStatus)

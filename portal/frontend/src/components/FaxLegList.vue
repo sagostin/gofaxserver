@@ -8,6 +8,10 @@ export interface FaxLeg {
   result_type: string // reception | bridge | transmission | delivery | submission | notify
   attempt_number: number
   endpoint_type: string
+  // Which configured endpoint produced this leg. Matters for failover ladders:
+  // several endpoints of the same kind can sit at different priorities, and
+  // the endpoint VALUE (an email address / webhook URL) is not exposed here.
+  endpoint_id?: number
   gateway: string // actual FS gateway used (transmission: winning gw; reception/bridge: arrival gw)
   success: boolean
   transferred_pages: number
@@ -161,7 +165,9 @@ function summary(l: FaxLeg): string {
   } else if (l.gateway) {
     facts.push(`via ${l.gateway}`)
   } else if (l.endpoint_type) {
-    facts.push(`endpoint ${l.endpoint_type}`)
+    // Include the endpoint id so failover legs are distinguishable — with a
+    // priority ladder, two endpoints of the same kind can both appear.
+    facts.push(l.endpoint_id ? `endpoint ${l.endpoint_type} #${l.endpoint_id}` : `endpoint ${l.endpoint_type}`)
   }
   const pages = fmtPages(l)
   if (pages) facts.push(pages)
@@ -200,6 +206,7 @@ function detailRows(l: FaxLeg): { k: string; v: string; copy?: string }[] {
   } else if (l.endpoint_type) {
     rows.push({ k: 'Endpoint', v: l.endpoint_type })
   }
+  if (l.endpoint_id) rows.push({ k: 'Endpoint ID', v: `#${l.endpoint_id}` })
   if (l.gateway) {
     const label = l.result_type === 'reception' || l.result_type === 'bridge' ? 'Arrival gateway' : 'Gateway'
     rows.push({ k: label, v: l.gateway })

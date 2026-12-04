@@ -23,6 +23,7 @@ import (
 	"strconv"
 
 	"github.com/kataras/iris/v12"
+	"github.com/sirupsen/logrus"
 )
 
 // Admin handlers for FreeSWITCH gateway template management and gateway
@@ -296,12 +297,44 @@ func (s *Server) handleDeprovisionGateway(ctx iris.Context) {
 
 // handleRescanFSProfile reloads the XML config and rescans the gateway
 // profile — safe, no impact on active calls.
+//
+// FreeSWITCH-only: this does NOT refresh gofaxserver's in-memory routing maps.
+// Use POST /admin/freeswitch/resync to do both.
 func (s *Server) handleRescanFSProfile(ctx iris.Context) {
 	if err := fsReloadGateways(); err != nil {
 		ctx.StatusCode(http.StatusBadGateway)
 		ctx.JSON(iris.Map{"error": "freeswitch rescan failed: " + err.Error()})
 		return
 	}
+	ctx.JSON(iris.Map{"ok": true, "profile": gatewayProfile()})
+}
+
+// handleResyncRouting reloads FreeSWITCH's XML and rescans the gateway
+// profile, then rebuilds every in-memory routing map from the database.
+//
+// This is the operation to reach for after any out-of-band change (direct SQL,
+// a portal edit that failed mid-flight, a gateway reprovision) and the
+// non-destructive alternative to restarting the sofia profile: no active call
+// is dropped. Both halves are required — a bare rescan leaves gofaxserver
+// routing by stale endpoints/ACLs, and a bare /admin/reload leaves FreeSWITCH
+// on the old gateway set.
+func (s *Server) handleResyncRouting(ctx iris.Context) {
+	if err := fsReloadGateways(); err != nil {
+		ctx.StatusCode(http.StatusBadGateway)
+		ctx.JSON(iris.Map{"error": "freeswitch rescan failed: " + err.Error()})
+		return
+	}
+	if err := s.ReloadData(); err != nil {
+		ctx.StatusCode(http.StatusInternalServerError)
+		ctx.JSON(iris.Map{"error": "freeswitch rescanned but in-memory reload failed: " + err.Error()})
+		return
+	}
+	s.LogManager.SendLog(s.LogManager.BuildLog(
+		"Routing.Resync",
+		"resynced freeswitch gateway profile and all in-memory routing state",
+		logrus.InfoLevel,
+		map[string]interface{}{"profile": gatewayProfile()},
+	))
 	ctx.JSON(iris.Map{"ok": true, "profile": gatewayProfile()})
 }
 

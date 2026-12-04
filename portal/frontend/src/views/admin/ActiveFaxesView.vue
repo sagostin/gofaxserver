@@ -31,6 +31,45 @@ const loaded = ref(false)
 const tenantFilter = ref('')
 const phaseFilter = ref('')
 
+// Maintenance drain state (mirrors gofaxserver's GET /admin/drain).
+const drain = ref<{ draining: boolean; in_flight: number; active_jobs: number; since?: string } | null>(null)
+const drainBusy = ref(false)
+const drainError = ref('')
+
+async function loadDrain() {
+  try {
+    drain.value = await api<{ draining: boolean; in_flight: number; active_jobs: number; since?: string }>('/admin/drain')
+    drainError.value = ''
+  } catch (e: any) { drainError.value = e.message }
+}
+
+async function startDrain() {
+  if (!confirm('Drain for maintenance? New inbound calls and outbound submissions will be refused (SIP/HTTP 503). Calls already in flight will complete normally.')) return
+  drainBusy.value = true
+  drainError.value = ''
+  try { await api('/admin/drain', { method: 'POST' }); await loadDrain() }
+  catch (e: any) { drainError.value = e.message }
+  finally { drainBusy.value = false }
+}
+
+async function releaseDrain() {
+  drainBusy.value = true
+  drainError.value = ''
+  try { await api('/admin/drain/release', { method: 'POST' }); await loadDrain() }
+  catch (e: any) { drainError.value = e.message }
+  finally { drainBusy.value = false }
+}
+
+// waitForDrain blocks upstream until no call is in flight (or the timeout),
+// so an operator can sequence a maintenance window without polling.
+async function waitForDrain() {
+  drainBusy.value = true
+  drainError.value = ''
+  try { drain.value = await api('/admin/drain?wait=120'); }
+  catch (e: any) { drainError.value = e.message }
+  finally { drainBusy.value = false }
+}
+
 async function load() {
   try {
     const d = await api<{ active: number; items: Run[] }>('/admin/faxes/active')
@@ -39,6 +78,7 @@ async function load() {
     error.value = ''
   } catch (e: any) { error.value = e.message }
   finally { loaded.value = true }
+  await loadDrain()
 }
 onMounted(() => { load(); timer.value = window.setInterval(load, 3000) })
 onUnmounted(() => { if (timer.value) clearInterval(timer.value) })
@@ -95,10 +135,36 @@ function phaseBadge(phase: string): string {
     default: return 'inactive'
   }
 }
+
+function fmtWhen(iso: string): string {
+  const d = new Date(iso)
+  return isNaN(d.getTime()) ? iso : d.toLocaleString()
+}
 </script>
 
 <template>
   <main class="page">
+    <div class="panel">
+      <h2>Maintenance drain</h2>
+      <p class="muted" style="margin-top:0">
+        Draining refuses <strong>new</strong> inbound calls (SIP 503) and outbound submissions (HTTP 503).
+        Calls already in flight complete normally — nothing is dropped. Jobs already accepted keep retrying.
+      </p>
+      <div v-if="drain" class="inline" style="align-items:center">
+        <span class="badge" :class="drain.draining ? 'failed' : 'success'">
+          {{ drain.draining ? 'DRAINING' : 'accepting calls' }}
+        </span>
+        <span class="muted">{{ drain.in_flight }} call(s) in flight · {{ drain.active_jobs }} job(s) tracked</span>
+        <span v-if="drain.draining && drain.since" class="muted">since {{ fmtWhen(drain.since) }}</span>
+        <button v-if="!drain.draining" :disabled="drainBusy" @click="startDrain">Drain calls</button>
+        <template v-else>
+          <button class="secondary" :disabled="drainBusy" @click="waitForDrain">Wait until drained</button>
+          <button :disabled="drainBusy" @click="releaseDrain">Release</button>
+        </template>
+      </div>
+      <p v-if="drainError" class="error" role="alert">{{ drainError }}</p>
+    </div>
+
     <div class="panel">
       <h2>Active faxes <span class="badge sending">{{ active }} in flight</span></h2>
       <div class="inline" style="margin-bottom:10px">

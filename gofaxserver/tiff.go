@@ -32,11 +32,21 @@ import (
 
 // tiffToPdf takes an input TIFF file path, converts it to a PDF using ImageMagick,
 // and returns the new PDF file's path. The original TIFF file is left unchanged.
+//
+// The output path is DERIVED from the input, so concurrent conversions of the
+// same TIFF collide on one output file — callers that may run in parallel must
+// use tiffToPdfTo with a unique destination.
 func tiffToPdf(inputTiff string) (pdfPath string, err error) {
 	// Derive the output PDF file name by replacing the TIFF extension with .pdf.
 	baseName := strings.TrimSuffix(inputTiff, filepath.Ext(inputTiff))
-	pdfPath = baseName + ".pdf"
+	return tiffToPdfTo(inputTiff, baseName+".pdf")
+}
 
+// tiffToPdfTo converts inputTiff to an explicit output path. Use this whenever
+// more than one conversion of the same source may be in flight (parallel
+// endpoint delivery), so each unit owns its own output file and can clean it up
+// without deleting a sibling's.
+func tiffToPdfTo(inputTiff, pdfPath string) (string, error) {
 	cmd := exec.Command("magick", inputTiff, pdfPath)
 	output, err := cmd.CombinedOutput()
 	if err != nil {

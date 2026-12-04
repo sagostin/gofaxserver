@@ -95,6 +95,18 @@ func (s *Server) loadWebPaths(app *iris.Application) {
 		// FreeSWITCH profile control (rescan is safe; restart drops calls).
 		admin.Post("/freeswitch/rescan", s.handleRescanFSProfile)
 		admin.Post("/freeswitch/profile/restart", s.handleRestartFSProfile)
+		// Rescan FreeSWITCH AND rebuild all in-memory routing state. Safe —
+		// drops no calls. Use this instead of a profile restart.
+		admin.Post("/freeswitch/resync", s.handleResyncRouting)
+
+		// Routing diagnostics: database vs in-memory vs FreeSWITCH, with a
+		// computed list of mismatches. Read-only.
+		admin.Get("/routing/explain", s.handleExplainRouting)
+
+		// Maintenance drain: refuse new calls, let in-flight calls finish.
+		admin.Get("/drain", s.handleDrainStatus)
+		admin.Post("/drain", s.handleStartDrain)
+		admin.Post("/drain/release", s.handleReleaseDrain)
 
 		// SIP brute-force sentry (dynamic IP banning).
 		admin.Get("/security/status", s.handleSecurityStatus)
@@ -425,6 +437,17 @@ func (s *Server) handleAddTenantNumber(ctx iris.Context) {
 		ctx.JSON(iris.Map{"error": "failed to add tenant number: " + err.Error()})
 		return
 	}
+	// A new number can make previously-unresolvable number-scoped endpoints
+	// routable, so refresh the routing maps rather than leaving them stale
+	// until the next /admin/reload.
+	if err := s.loadEndpoints(); err != nil {
+		s.LogManager.SendLog(s.LogManager.BuildLog(
+			"Endpoint.Load",
+			fmt.Sprintf("number added but endpoint reload failed (routing may be stale until /admin/reload): %v", err),
+			logrus.ErrorLevel,
+			map[string]interface{}{"number": tn.Number},
+		))
+	}
 	ctx.JSON(tn)
 }
 
@@ -453,6 +476,16 @@ func (s *Server) handleUpdateTenantNumber(ctx iris.Context) {
 	s.mu.Lock()
 	s.TenantNumbers[tn.Number] = &tn
 	s.mu.Unlock()
+	// The number string is the routing key for number-scoped endpoints; if it
+	// changed, the old key's endpoints must be re-resolved.
+	if err := s.loadEndpoints(); err != nil {
+		s.LogManager.SendLog(s.LogManager.BuildLog(
+			"Endpoint.Load",
+			fmt.Sprintf("number updated but endpoint reload failed (routing may be stale until /admin/reload): %v", err),
+			logrus.ErrorLevel,
+			map[string]interface{}{"number": tn.Number},
+		))
+	}
 	ctx.JSON(tn)
 }
 
@@ -476,6 +509,16 @@ func (s *Server) handleDeleteTenantNumber(ctx iris.Context) {
 		ctx.StatusCode(http.StatusInternalServerError)
 		ctx.JSON(iris.Map{"error": "failed to delete tenant number: " + err.Error()})
 		return
+	}
+	// Endpoints scoped to the removed number can no longer resolve their key;
+	// reload so they stop being offered for routing.
+	if err := s.loadEndpoints(); err != nil {
+		s.LogManager.SendLog(s.LogManager.BuildLog(
+			"Endpoint.Load",
+			fmt.Sprintf("number deleted but endpoint reload failed (routing may be stale until /admin/reload): %v", err),
+			logrus.ErrorLevel,
+			map[string]interface{}{"number": numberStr},
+		))
 	}
 	ctx.JSON(iris.Map{"message": "tenant number deleted successfully"})
 }
@@ -606,6 +649,17 @@ func (s *Server) handleDeleteEndpoint(ctx iris.Context) {
 // handleDocumentUpload receives an uploaded document, validates it, converts it to TIFF using ImageMagick's 'convert' command,
 // and enqueues a FaxJob for processing. It also extracts the source/destination numbers from the request.
 func (s *Server) handleDocumentUpload(ctx iris.Context) {
+	// Maintenance drain: refuse new outbound submissions. Jobs already admitted
+	// keep their retries and complete normally (see drain.go).
+	if s.Drain != nil && s.Drain.Draining() {
+		ctx.StatusCode(http.StatusServiceUnavailable)
+		ctx.JSON(iris.Map{
+			"error":     "server is draining for maintenance; new fax submissions are temporarily refused",
+			"in_flight": s.Drain.InFlight(),
+		})
+		return
+	}
+
 	// Retrieve the file from the form (field name "document")
 	file, fileHeader, err := ctx.FormFile("file")
 	if err != nil {

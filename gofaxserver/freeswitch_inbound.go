@@ -263,6 +263,31 @@ func (e *EventSocketServer) handler(c *eventsocket.Connection) {
 	}
 	gateway := strings.Split(ep1, ":")[0]
 
+	// --- Maintenance drain ---------------------------------------------------
+	// Placed after the ACL check (so a drain does not mask brute-force
+	// attempts, and so an unauthorised source never consumes a drain slot) but
+	// before any media is negotiated — the call is rejected with SIP 503 and no
+	// answer/bridge/rxfax is ever executed.
+	//
+	// Admit registers this call as in-flight and is atomic with respect to
+	// Drain.Start, so a drain can never report "drained" while a call that
+	// passed this gate is still setting up. Every return path below must reach
+	// the deferred End().
+	if e.server.Drain != nil {
+		if !e.server.Drain.Admit() {
+			logf(
+				logrus.WarnLevel,
+				"rejected call during maintenance drain (to: %s from: %s <%s>) - ip: %s",
+				map[string]interface{}{"uuid": channelUUID.String(), "ip": sourceIP, "gateway": gateway},
+				recipient, cidNum, cidName, sourceIP,
+			)
+			exec("respond", "503", true)
+			_, _ = c.Send("exit")
+			return
+		}
+		defer e.server.Drain.End()
+	}
+
 	logf(
 		logrus.InfoLevel,
 		"Incoming call to %s from %s <%s> via gateway %s",
@@ -378,7 +403,11 @@ func (e *EventSocketServer) handler(c *eventsocket.Connection) {
 			exportParts = append(exportParts, chanVarPairs(mediaVars)...)
 			exportStr := "{" + strings.Join(exportParts, ",") + "}"
 
-			dsGateways := endpointGatewayDialstringTagged(e.server.UpstreamFsGateways, dstNum)
+			// Snapshot the upstream list once: it drives both the dialstring
+			// and the per-leg ESL filters, and a reload mid-call must not make
+			// the two disagree.
+			upstreams := e.server.Upstreams()
+			dsGateways := endpointGatewayDialstringTagged(upstreams, dstNum)
 			logf(logrus.InfoLevel, "FS_INBOUND → OUTBOUND BRIDGE %s", map[string]interface{}{"uuid": channelUUID.String()}, dsGateways)
 
 			// Subscribe to the tagged upstream b-legs before dialing: the
@@ -386,7 +415,7 @@ func (e *EventSocketServer) handler(c *eventsocket.Connection) {
 			// even failed attempts emit events (per-gateway hangup causes) —
 			// the only attribution signal when no leg ever answers. ESL
 			// filters are ORed, so the a-leg filter is unaffected.
-			for _, gw := range e.server.UpstreamFsGateways {
+			for _, gw := range upstreams {
 				send(fmt.Sprintf("filter Variable_%s %s", bridgeGatewayTagVar, gw))
 			}
 
@@ -413,7 +442,7 @@ func (e *EventSocketServer) handler(c *eventsocket.Connection) {
 	if !enableBridge {
 		// Check if this is an upstream gateway call
 		isUpstreamGateway := false
-		for _, upstream := range e.server.UpstreamFsGateways {
+		for _, upstream := range e.server.Upstreams() {
 			if strings.EqualFold(gateway, upstream) {
 				isUpstreamGateway = true
 				break

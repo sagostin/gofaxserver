@@ -60,6 +60,62 @@ func (s *Server) adminRestartFSProfile(ctx iris.Context) {
 	ctx.JSON(map[string]bool{"ok": true})
 }
 
+// ---------- Maintenance drain ----------
+
+// adminDrainStatus reports drain state. ?wait=<seconds> blocks upstream until
+// no call is in flight or the timeout elapses.
+func (s *Server) adminDrainStatus(ctx iris.Context) {
+	wait := ctx.URLParamIntDefault("wait", 0)
+	if wait < 0 {
+		ctx.StatusCode(400)
+		ctx.JSON(map[string]string{"error": "wait must be a non-negative number of seconds"})
+		return
+	}
+	out, err := s.FX.DrainStatus(wait)
+	if err != nil {
+		ctx.StatusCode(502)
+		ctx.JSON(map[string]string{"error": "upstream drain status failed: " + err.Error()})
+		return
+	}
+	ctx.JSON(out)
+}
+
+// adminStartDrain refuses new calls; in-flight calls run to completion.
+func (s *Server) adminStartDrain(ctx iris.Context) {
+	out, err := s.FX.StartDrain()
+	if err != nil {
+		ctx.StatusCode(502)
+		ctx.JSON(map[string]string{"error": "upstream drain failed: " + err.Error()})
+		return
+	}
+	s.audit(ctx, "DRAIN_START", "server", out)
+	ctx.JSON(out)
+}
+
+// adminReleaseDrain re-admits calls.
+func (s *Server) adminReleaseDrain(ctx iris.Context) {
+	out, err := s.FX.ReleaseDrain()
+	if err != nil {
+		ctx.StatusCode(502)
+		ctx.JSON(map[string]string{"error": "upstream drain release failed: " + err.Error()})
+		return
+	}
+	s.audit(ctx, "DRAIN_RELEASE", "server", out)
+	ctx.JSON(out)
+}
+
+// adminResyncRouting reloads FreeSWITCH's gateway profile AND rebuilds every
+// in-memory routing map upstream. Safe — drops no calls.
+func (s *Server) adminResyncRouting(ctx iris.Context) {
+	if err := s.FX.ResyncRouting(); err != nil {
+		ctx.StatusCode(502)
+		ctx.JSON(map[string]string{"error": "upstream routing resync failed: " + err.Error()})
+		return
+	}
+	s.audit(ctx, "ROUTING_RESYNC", "freeswitch", nil)
+	ctx.JSON(map[string]bool{"ok": true})
+}
+
 // ---------- Upstream pickers (read-only; also feed scope dropdowns) ----------
 
 // adminListUpstreamTenants lists gofaxserver tenants, including those with no

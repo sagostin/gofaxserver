@@ -25,6 +25,7 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -333,17 +334,22 @@ type FaxStatusRow struct {
 // /admin/fax-results listing — a single fax_job_results row with its own
 // call_uuid, correlated to a job via job_uuid.
 type FaxResultRow struct {
-	ID               uint       `json:"id"`
-	SrcTenantID      uint       `json:"src_tenant_id"`
-	DstTenantID      uint       `json:"dst_tenant_id"`
-	JobUUID          string     `json:"job_uuid"`
-	CallUUID         string     `json:"call_uuid"`
-	CalleeNumber     string     `json:"callee_number"`
-	CallerIdNumber   string     `json:"caller_id_number"`
-	CallerIdName     string     `json:"caller_id_name"`
-	ResultType       string     `json:"result_type"`
-	AttemptNumber    int        `json:"attempt_number"`
-	EndpointType     string     `json:"endpoint_type"`
+	ID             uint   `json:"id"`
+	SrcTenantID    uint   `json:"src_tenant_id"`
+	DstTenantID    uint   `json:"dst_tenant_id"`
+	JobUUID        string `json:"job_uuid"`
+	CallUUID       string `json:"call_uuid"`
+	CalleeNumber   string `json:"callee_number"`
+	CallerIdNumber string `json:"caller_id_number"`
+	CallerIdName   string `json:"caller_id_name"`
+	ResultType     string `json:"result_type"`
+	AttemptNumber  int    `json:"attempt_number"`
+	EndpointType   string `json:"endpoint_type"`
+	// EndpointID identifies WHICH configured endpoint produced this leg. The
+	// endpoint VALUE is deliberately not mirrored here (it can be an email
+	// address or a webhook URL); the ID is enough to look the endpoint up in
+	// the admin Endpoints view without widening PII exposure.
+	EndpointID       uint       `json:"endpoint_id"`
 	Gateway          string     `json:"gateway"`
 	NPages           int        `json:"npages"`
 	SignalRate       int        `json:"signal_rate"`
@@ -619,6 +625,53 @@ func (c *Client) RescanFSProfile() error {
 
 func (c *Client) RestartFSProfile() error {
 	return c.doAdmin(http.MethodPost, "/admin/freeswitch/profile/restart?confirm=true", nil, nil)
+}
+
+// ResyncRouting reloads FreeSWITCH's gateway profile AND rebuilds every
+// in-memory routing map on gofaxserver. Safe — drops no calls. This is the
+// non-destructive alternative to a sofia profile restart after any out-of-band
+// routing change.
+func (c *Client) ResyncRouting() error {
+	return c.doAdmin(http.MethodPost, "/admin/freeswitch/resync", nil, nil)
+}
+
+// --- Maintenance drain ---
+
+// DrainStatus mirrors gofaxserver's GET /admin/drain payload.
+type DrainStatus struct {
+	Draining bool       `json:"draining"`
+	Since    *time.Time `json:"since,omitempty"`
+	InFlight int64      `json:"in_flight"`
+	// ActiveJobs is gofaxserver's FaxTracker count, reported for visibility
+	// only — it is not what the drain waits on.
+	ActiveJobs int   `json:"active_jobs"`
+	Drained    *bool `json:"drained,omitempty"`
+}
+
+// DrainStatus fetches drain state. waitSeconds > 0 blocks upstream until no
+// call is in flight or the timeout elapses.
+func (c *Client) DrainStatus(waitSeconds int) (*DrainStatus, error) {
+	path := "/admin/drain"
+	if waitSeconds > 0 {
+		path += "?wait=" + strconv.Itoa(waitSeconds)
+	}
+	out := &DrainStatus{}
+	err := c.doAdmin(http.MethodGet, path, nil, out)
+	return out, err
+}
+
+// StartDrain refuses new calls while letting in-flight calls complete.
+func (c *Client) StartDrain() (*DrainStatus, error) {
+	out := &DrainStatus{}
+	err := c.doAdmin(http.MethodPost, "/admin/drain", nil, out)
+	return out, err
+}
+
+// ReleaseDrain re-admits calls.
+func (c *Client) ReleaseDrain() (*DrainStatus, error) {
+	out := &DrainStatus{}
+	err := c.doAdmin(http.MethodPost, "/admin/drain/release", nil, out)
+	return out, err
 }
 
 // --- dialplan rules ---

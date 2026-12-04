@@ -771,6 +771,9 @@ func (s *Server) ProvisionGateway(spec GatewayProvisionSpec) (*GatewayStatus, er
 	gw.EndpointID = ep.ID
 	if err := s.DB.Create(&gw).Error; err != nil {
 		_ = s.removeEndpointFromDB(ep.ID)
+		// removeEndpointFromDB is DB-only; refresh the routing maps so the
+		// rolled-back endpoint does not linger in memory.
+		_ = s.loadEndpoints()
 		os.Remove(path)
 		_ = fsKillGateway(spec.Name)
 		return nil, fmt.Errorf("persist gateway config: %w", err)
@@ -832,13 +835,35 @@ func (s *Server) UpdateGateway(name string, spec GatewayProvisionSpec) (*Gateway
 
 	spec.Name = name
 
+	// Capture the current XML BEFORE overwriting it, so a failed FreeSWITCH
+	// reload can be rolled back to what is actually loaded.
+	prevXML, prevErr := os.ReadFile(filepath.Join(dir, name+".xml"))
+
 	path, err := writeGatewayFile(dir, name, rendered)
 	if err != nil {
 		return nil, err
 	}
 	applyGatewayFileOwner(s.LogManager, path)
 	if err := fsReloadGateways(); err != nil {
-		return nil, fmt.Errorf("updated %s but FreeSWITCH reload failed: %w", path, err)
+		// Roll the file back. Without this the NEW XML stays on disk while
+		// FreeSWITCH keeps the OLD gateway loaded, so the next rescan or repair
+		// silently applies a change the operator believes was rejected.
+		// ProvisionGateway and ProvisionGatewayFromEndpoint already roll back;
+		// UpdateGateway must too.
+		if prevErr == nil && len(prevXML) > 0 {
+			if wErr := os.WriteFile(path, prevXML, 0o640); wErr != nil {
+				s.LogManager.SendLog(s.LogManager.BuildLog(
+					"Gateway.Provision",
+					fmt.Sprintf("gateway %s reload failed AND rollback of %s failed: %v", name, path, wErr),
+					logrus.ErrorLevel,
+					map[string]interface{}{"gateway": name, "file": path},
+				))
+			}
+			applyGatewayFileOwner(s.LogManager, path)
+		} else {
+			_ = os.Remove(path)
+		}
+		return nil, fmt.Errorf("updated %s but FreeSWITCH reload failed (rolled back): %w", path, err)
 	}
 
 	// Endpoint handling on update: preserve the linked endpoint's scope,
@@ -949,6 +974,14 @@ func (s *Server) DeprovisionGateway(name string) error {
 	if err := s.DB.Delete(&gw).Error; err != nil {
 		return fmt.Errorf("delete gateway config: %w", err)
 	}
+	// The linked endpoint row is deliberately retained, but the routing maps
+	// must be refreshed so the gateway stops appearing in the upstream list.
+	// Without this, a deprovisioned gateway kept being offered for routing
+	// (and its "name:ip" ACL entry kept accepting inbound calls) until a
+	// process restart.
+	if err := s.loadEndpoints(); err != nil {
+		return fmt.Errorf("gateway deprovisioned but endpoint reload failed (routing may be stale until /admin/reload): %w", err)
+	}
 	s.LogManager.SendLog(s.LogManager.BuildLog(
 		"Gateway.Provision",
 		fmt.Sprintf("deprovisioned gateway %s", name),
@@ -1044,6 +1077,39 @@ func (s *Server) ProvisionGatewayFromEndpoint(spec ProvisionGatewayFromEndpointS
 		os.Remove(path)
 		_ = fsKillGateway(name)
 		return nil, fmt.Errorf("persist gateway config: %w", err)
+	}
+
+	// Keep the endpoint's "name:ip" value in sync with the realm actually
+	// rendered into the XML. The endpoint value is what feeds the inbound ACL,
+	// so letting an explicit params.realm diverge from it leaves FreeSWITCH
+	// talking to one peer while gofaxserver authorises another — a silent
+	// mismatch that only surfaces as unexplained 401s or wrong-gateway
+	// attribution.
+	if newValue := endpointValue(name, ip, params); newValue != ep.Endpoint {
+		oldValue := ep.Endpoint
+		ep.Endpoint = newValue
+		if err := s.updateEndpoint(&ep); err != nil {
+			s.LogManager.SendLog(s.LogManager.BuildLog(
+				"Gateway.Provision",
+				fmt.Sprintf("gateway %s provisioned but endpoint %d value could not be synced from %q to %q: %v",
+					name, ep.ID, oldValue, newValue, err),
+				logrus.ErrorLevel,
+				map[string]interface{}{"gateway": name, "endpoint_id": ep.ID},
+			))
+		} else {
+			s.LogManager.SendLog(s.LogManager.BuildLog(
+				"Gateway.Provision",
+				fmt.Sprintf("endpoint %d value synced %q -> %q to match provisioned gateway %s", ep.ID, oldValue, newValue, name),
+				logrus.InfoLevel,
+				map[string]interface{}{"gateway": name, "endpoint_id": ep.ID},
+			))
+		}
+	}
+
+	// Refresh the routing maps: the endpoint value (and therefore the ACL and
+	// its DNS resolution) may have changed above.
+	if err := s.loadEndpoints(); err != nil {
+		return nil, fmt.Errorf("gateway provisioned but endpoint reload failed (routing may be stale until /admin/reload): %w", err)
 	}
 
 	s.LogManager.SendLog(s.LogManager.BuildLog(
