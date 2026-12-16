@@ -4,39 +4,37 @@
 #
 # Usage:  ./scripts/backup-portal-env.sh [backup_dir]
 #
-# Defaults to ./backups/portal-env/
+# This file carries PORTAL_ENCRYPTION_KEY and PORTAL_SESSION_SECRET; a portal
+# database restored without it is undecryptable. See BACKUP.md.
 #
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+# shellcheck source=scripts/backup-common.sh
+source "$SCRIPT_DIR/backup-common.sh"
+
+backup_init
+
 PORTAL_DIR="${PORTAL_DIR:-$PROJECT_ROOT/portal}"
-ENV_FILE="${PORTAL_ENV_FILE:-$PORTAL_DIR/.env}"
+PORTAL_ENV_FILE="${PORTAL_ENV_FILE:-$PORTAL_DIR/.env}"
+load_env_file "$PORTAL_ENV_FILE"
 
-if [[ ! -f "$ENV_FILE" ]]; then
-  echo "ERROR: Fax Portal .env not found at $ENV_FILE" >&2
-  exit 1
-fi
+resolve_backup_paths portal-env "${1:-}"
+acquire_run_lock
 
-# ── Defaults ────────────────────────────────────────────────
-BACKUP_DIR="${1:-$PROJECT_ROOT/backups/portal-env}"
-TIMESTAMP="$(date +%Y%m%d_%H%M%S)"
-KEEP_DAYS="${BACKUP_KEEP_DAYS:-90}"
+[[ -f "$PORTAL_ENV_FILE" ]] || die "Fax Portal .env not found at $PORTAL_ENV_FILE"
 
-mkdir -p "$BACKUP_DIR"
-
-BACKUP_FILE="$BACKUP_DIR/.env_${TIMESTAMP}"
+NAME=".env_${RUN_ID}"
+STAGED="$STAGE_DIR/${NAME}.partial"
 
 # ── Copy ────────────────────────────────────────────────────
-cp "$ENV_FILE" "$BACKUP_FILE"
-chmod 600 "$BACKUP_FILE"
+cp "$PORTAL_ENV_FILE" "$STAGED"
+chmod 600 "$STAGED"
 
-echo "[$(date)] Fax Portal .env backed up to $BACKUP_FILE"
+validate_artifact "$STAGED" file
+finalize_artifact portal-env "$STAGED" "$NAME"
+prune_backups portal-env
 
-# ── Prune old backups ──────────────────────────────────────
-PRUNED=$(find "$BACKUP_DIR" -name ".env_*" -mtime +"$KEEP_DAYS" -print -delete | wc -l)
-if [[ "$PRUNED" -gt 0 ]]; then
-  echo "[$(date)] Pruned $PRUNED backup(s) older than ${KEEP_DAYS} days."
-fi
-
-echo "[$(date)] Done."
+manifest_append_status portal-env ok
+finish_run complete
+log "done."

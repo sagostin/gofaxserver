@@ -31,7 +31,14 @@ python setup-tenant-tui.py
 
 ## Backup Scripts
 
-See individual script files for backup utilities:
+Backups are written to a **staging** directory and only renamed into the
+completed backup root once each artifact is complete, validated and
+checksummed — a snapshot tool watching the backup root never captures a
+partial file. See [BACKUP.md](../BACKUP.md) for configuration, the borg
+recipe and the recovery runbook.
+
+- `backup-common.sh` - Shared library sourced by every backup script (config
+  loading, staging/publish, optional gpg, manifests, retention, locking)
 - `backup-all.sh` - Full runtime backup for gofaxserver and, when configured, the portal
 - `backup-db.sh` - GoFaxServer database backup
 - `backup-env.sh` - GoFaxServer root environment backup
@@ -40,4 +47,5 @@ See individual script files for backup utilities:
 - `backup-portal-db.sh` - Portal database backup (includes branding and stored faxes)
 - `backup-portal-env.sh` - Portal environment and encryption-secret backup
 - `backup-portal-config.sh` - Optional portal config backup
-- `backup-ftp-upload.sh` - FTP upload utility, including hidden `.env` snapshots
+- `backup-ftp-upload.sh` - Opt-in FTP upload utility, including hidden `.env` snapshots
+- `verify-backup.sh` - Checksum/format/manifest verification of a completed backup set

@@ -30,6 +30,8 @@ Caddyfile
 postgres/data/
 volumes/
 backups/
+backups.staging/
+*.staging/
 bin/
 
 # --- Logs & misc ---
