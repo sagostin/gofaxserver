@@ -399,9 +399,11 @@ func (s *Server) seedGatewayTemplates() error {
 // FreeSWITCH control (ESL)
 // ---------------------------------------------------------------------------
 
-// fsAPI runs a single `api` command against FreeSWITCH over a short-lived
-// event socket connection and returns the trimmed reply body.
-func fsAPI(cmd string) (string, error) {
+// fsAPISend is the raw ESL transport: it runs a single `api` command over a
+// short-lived event socket connection and returns the trimmed reply body
+// without interpreting it. It is a package variable so tests can stub
+// FreeSWITCH and assert the exact command sequences.
+var fsAPISend = func(cmd string) (string, error) {
 	conn, err := eventsocket.Dial(
 		gofaxlib.Config.FreeSwitch.EventClientSocket,
 		gofaxlib.Config.FreeSwitch.EventClientSocketPassword,
@@ -417,7 +419,49 @@ func fsAPI(cmd string) (string, error) {
 	return strings.TrimSpace(ev.Body), nil
 }
 
-// fsReloadGateways makes FreeSWITCH pick up gateway file changes on the configured profile.
+// fsSleep is time.Sleep, replaceable in tests.
+var fsSleep = time.Sleep
+
+// fsGatewayGonePoll / fsGatewayGoneTimeout bound how long a gateway update
+// waits for sofia to finish destroying a killed gateway before rescanning.
+var (
+	fsGatewayGonePoll    = 250 * time.Millisecond
+	fsGatewayGoneTimeout = 5 * time.Second
+)
+
+// fsRestartMaxRetries is how many times fsRestartProfile re-issues the
+// restart after sofia refuses it for minimum uptime.
+const fsRestartMaxRetries = 3
+
+// fsReplyError reports whether a FreeSWITCH api reply is a failure. FreeSWITCH
+// returns failures as ordinary reply bodies, so a successful ESL round trip
+// says nothing about whether the command did anything.
+func fsReplyError(cmd, out string) error {
+	switch {
+	case strings.HasPrefix(out, "-ERR"),
+		strings.HasPrefix(out, "-USAGE"),
+		strings.Contains(out, "Unknown Command"),
+		strings.HasPrefix(out, "Invalid Profile"):
+		return fmt.Errorf("freeswitch %q: %s", cmd, out)
+	}
+	return nil
+}
+
+// fsAPI runs a single `api` command against FreeSWITCH and returns the
+// trimmed reply body. Replies FreeSWITCH uses to signal failure (-ERR,
+// Unknown Command, Invalid Profile) are returned as errors along with the body.
+func fsAPI(cmd string) (string, error) {
+	out, err := fsAPISend(cmd)
+	if err != nil {
+		return out, err
+	}
+	return out, fsReplyError(cmd, out)
+}
+
+// fsReloadGateways makes FreeSWITCH pick up gateway file changes on the
+// configured profile. Note that `sofia profile <p> rescan` only ADDS gateways
+// that are new in the config: it never changes or removes one that is already
+// loaded. Use fsApplyGatewayUpdate for an existing gateway.
 func fsReloadGateways() error {
 	if _, err := fsAPI("reloadxml"); err != nil {
 		return err
@@ -426,23 +470,106 @@ func fsReloadGateways() error {
 	return err
 }
 
-// fsKillGateway tears down a single gateway and rescans the profile.
+// fsKillGatewayOnly removes a loaded gateway from the profile without
+// rescanning. A gateway that was never loaded ("-ERR no such gateway") is not
+// an error.
+func fsKillGatewayOnly(name string) error {
+	out, err := fsAPI("sofia profile " + gatewayProfile() + " killgw " + name)
+	if err != nil && strings.Contains(strings.ToLower(out), "no such gateway") {
+		return nil
+	}
+	return err
+}
+
+// fsWaitGatewayGone polls `sofia status gateway <name>` until sofia reports
+// the gateway as gone. killgw only marks it for deletion; the reaper destroys
+// it (and unregisters) asynchronously, and a rescan issued before that
+// happens sees the name as still loaded and skips it.
+func fsWaitGatewayGone(name string) error {
+	deadline := time.Now().Add(fsGatewayGoneTimeout)
+	for {
+		out, err := fsAPISend("sofia status gateway " + name)
+		if err == nil && strings.Contains(out, "Invalid Gateway") {
+			return nil
+		}
+		if !time.Now().Before(deadline) {
+			if err != nil {
+				return fmt.Errorf("gateway %s still loaded after %s (last status check: %w)", name, fsGatewayGoneTimeout, err)
+			}
+			return fmt.Errorf("gateway %s still loaded after %s", name, fsGatewayGoneTimeout)
+		}
+		fsSleep(fsGatewayGonePoll)
+	}
+}
+
+// fsKillGateway tears down a single gateway and rescans the profile (so any
+// remaining configured gateways are still loaded).
 func fsKillGateway(name string) error {
-	// killgw fails when the gateway was never loaded; that is fine.
-	_, _ = fsAPI("sofia killgw " + gatewayProfile() + " " + name)
+	if err := fsKillGatewayOnly(name); err != nil {
+		return err
+	}
 	return fsReloadGateways()
 }
 
+// fsApplyGatewayUpdate makes FreeSWITCH load a changed gateway file. Because
+// rescan never touches an already-loaded gateway, the old one is killed,
+// awaited until sofia has destroyed it, and only then is the XML reloaded and
+// the profile rescanned to load the new definition.
+func fsApplyGatewayUpdate(oldName, newName string) error {
+	if err := fsKillGatewayOnly(oldName); err != nil {
+		return err
+	}
+	if err := fsWaitGatewayGone(oldName); err != nil {
+		return err
+	}
+	if newName != oldName {
+		if err := fsKillGatewayOnly(newName); err != nil {
+			return err
+		}
+		if err := fsWaitGatewayGone(newName); err != nil {
+			return err
+		}
+	}
+	return fsReloadGateways()
+}
+
+// fsMinUptimeRe matches sofia's refusal to stop/restart a profile that has
+// been up for less than 10 seconds. It is a normal reply, not -ERR:
+//
+//	Profile fax must be up for at least 10 seconds to stop/restart.
+//	Please wait 7 seconds
+//
+// ("second" is singular when the wait is 1).
+var fsMinUptimeRe = regexp.MustCompile(`must be up for at least \d+ seconds? to stop/restart\.?\s*Please wait (\d+) seconds?`)
+
 // fsRestartProfile restarts the configured sofia profile. This drops all
 // active calls on the profile — callers must require explicit confirmation.
+// If sofia refuses because the profile was (re)started too recently, it waits
+// the requested time plus one second and retries, up to fsRestartMaxRetries.
 func fsRestartProfile() error {
-	_, err := fsAPI("sofia profile " + gatewayProfile() + " restart")
-	return err
+	cmd := "sofia profile " + gatewayProfile() + " restart"
+	for attempt := 0; ; attempt++ {
+		out, err := fsAPI(cmd)
+		if err != nil {
+			return err
+		}
+		m := fsMinUptimeRe.FindStringSubmatch(out)
+		if m == nil {
+			return nil
+		}
+		if attempt >= fsRestartMaxRetries {
+			return fmt.Errorf("sofia profile %s refused restart after %d retries: profile has not been up long enough (%s)",
+				gatewayProfile(), fsRestartMaxRetries, strings.ReplaceAll(out, "\n", " "))
+		}
+		wait, _ := strconv.Atoi(m[1])
+		fsSleep(time.Duration(wait+1) * time.Second)
+	}
 }
 
 // fsGatewayState best-effort parses `sofia status gateway <name>` output.
 func fsGatewayState(name string) string {
-	out, err := fsAPI("sofia status gateway " + name)
+	// Raw send: "Invalid Gateway" / -ERR replies are interpreted below.
+	out, err := fsAPISend("sofia status gateway " + name)
 	if err != nil {
 		return "unknown"
 	}
@@ -844,7 +971,9 @@ func (s *Server) UpdateGateway(name string, spec GatewayProvisionSpec) (*Gateway
 		return nil, err
 	}
 	applyGatewayFileOwner(s.LogManager, path)
-	if err := fsReloadGateways(); err != nil {
+	// A plain rescan never changes an already-loaded gateway, so the old one
+	// is killed and awaited before the profile is rescanned.
+	if err := fsApplyGatewayUpdate(name, name); err != nil {
 		// Roll the file back. Without this the NEW XML stays on disk while
 		// FreeSWITCH keeps the OLD gateway loaded, so the next rescan or repair
 		// silently applies a change the operator believes was rejected.
@@ -862,6 +991,16 @@ func (s *Server) UpdateGateway(name string, spec GatewayProvisionSpec) (*Gateway
 			applyGatewayFileOwner(s.LogManager, path)
 		} else {
 			_ = os.Remove(path)
+		}
+		// The old gateway may already have been killed: rescan so the
+		// restored definition is loaded again rather than left absent.
+		if rErr := fsReloadGateways(); rErr != nil {
+			s.LogManager.SendLog(s.LogManager.BuildLog(
+				"Gateway.Provision",
+				fmt.Sprintf("gateway %s update failed and reloading the restored definition also failed: %v", name, rErr),
+				logrus.ErrorLevel,
+				map[string]interface{}{"gateway": name, "file": path},
+			))
 		}
 		return nil, fmt.Errorf("updated %s but FreeSWITCH reload failed (rolled back): %w", path, err)
 	}
@@ -1297,7 +1436,9 @@ func (s *Server) RepairGateway(name string) (*GatewayStatus, error) {
 		return nil, err
 	}
 	applyGatewayFileOwner(s.LogManager, path)
-	if err := fsReloadGateways(); err != nil {
+	// Kill-and-rescan: a loaded gateway whose file was edited out-of-band is
+	// not refreshed by a plain rescan.
+	if err := fsApplyGatewayUpdate(name, name); err != nil {
 		return nil, fmt.Errorf("rewrote %s but FreeSWITCH reload failed: %w", path, err)
 	}
 	s.LogManager.SendLog(s.LogManager.BuildLog(
