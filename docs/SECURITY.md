@@ -140,7 +140,15 @@ When it fails:
 - **"check failed":** the lookup itself broke, so the result is unknown.
 
 It checks this repo's pins, not what is running on your servers, and does not
-cover Debian packages, Go modules or npm packages.
+cover Debian packages or ImageMagick (also compiled from source, in
+`Dockerfile`).
+
+Go modules, npm packages, base images and GitHub Actions are covered by
+Dependabot (`.github/dependabot.yml`), which opens update PRs weekly. The
+**Test** Action runs the Go tests and compiles both apps on each PR. It does not
+send a fax or open the portal UI, so try major updates before merging them.
+Dependabot alerts and security updates are switched on separately, in the
+repository's security settings.
 
 ## Operational notes
 
