@@ -22,6 +22,8 @@
 	    <param name="sip-trace" value="no"/>
 	    <param name="sip-capture" value="no"/>
 	    <param name="rfc2833-pt" value="101"/>
+		<param name="enable-chat" value="false"/>
+		<param name="disable-transfer" value="true"/>
 	    <!--<param name="enable-rfc-5626" value="true"/> -->
 
 	    <param name="dialplan" value="inline:socket:127.0.0.1:8022 async full"/>
