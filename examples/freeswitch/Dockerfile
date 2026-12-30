@@ -11,8 +11,9 @@
 # by docker-compose.full.yml at runtime — it is NOT baked in, so editing
 # vars.xml / sofia.conf.xml only needs a container restart.
 #
-# Nothing here updates itself: watch the FreeSWITCH, sofia-sip and spandsp
-# releases for security fixes, and bump the commits below.
+# Nothing here updates itself. The "CVE check" GitHub Action reports known
+# vulnerabilities in the commits pinned below; pin release tags only, so it can
+# match them to a version.
 
 # --- patched libspandsp4 ---------------------------------------------------
 # Every spandsp 3.1.x renders the fax page header at double width, which pushes

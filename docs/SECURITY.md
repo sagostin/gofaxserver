@@ -118,6 +118,30 @@ auto-unbans, firewall errors) and a ban/unban UI.
 - `make fs-config` never overwrites a live config, so add both settings by hand
   to deployments created before they were in the example.
 
+### Checking for known vulnerabilities
+
+The container image compiles FreeSWITCH, sofia-sip and spandsp from pinned
+commits, so neither `apt` nor an image scanner reports their vulnerabilities.
+The **CVE check** GitHub Action looks the pins up in [OSV](https://osv.dev) and
+in each project's GitHub security advisories. It runs daily and whenever a pin
+changes. To run it locally:
+
+```bash
+python3 scripts/check-cves.py
+```
+
+When it fails:
+
+- **A fixed release exists:** update the commit in
+  `examples/freeswitch/Dockerfile` (or `packaging/spandsp/build-deb.sh`),
+  rebuild, and upgrade your deployments.
+- **There is no fix, or it does not affect us:** add it to
+  `.github/cve-ignore.txt` with a reason and an expiry date.
+- **"check failed":** the lookup itself broke, so the result is unknown.
+
+It checks this repo's pins, not what is running on your servers, and does not
+cover Debian packages, Go modules or npm packages.
+
 ## Operational notes
 
 - **Rollout**: start with `backend: "log-only"` to observe what *would* be
