@@ -14,8 +14,8 @@ github.com/Joker/jade
 # github.com/Shopify/goreferrer v0.0.0-20220729165902-8cddb4f5de06
 ## explicit; go 1.17
 github.com/Shopify/goreferrer
-# github.com/andybalholm/brotli v1.1.0
-## explicit; go 1.13
+# github.com/andybalholm/brotli v1.2.7
+## explicit; go 1.22
 github.com/andybalholm/brotli
 github.com/andybalholm/brotli/matchfinder
 # github.com/aymerick/douceur v0.2.0
@@ -43,9 +43,6 @@ github.com/gomarkdown/markdown
 github.com/gomarkdown/markdown/ast
 github.com/gomarkdown/markdown/html
 github.com/gomarkdown/markdown/parser
-# github.com/gonicus/gofaxip v0.0.0-20240726092636-59a90a744c57
-## explicit; go 1.15
-github.com/gonicus/gofaxip/gofaxlib/logger
 # github.com/google/uuid v1.6.0
 ## explicit
 github.com/google/uuid
