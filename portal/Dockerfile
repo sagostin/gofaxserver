@@ -15,7 +15,7 @@ COPY portal/ ./
 COPY --from=ui /src/internal/web/dist ./internal/web/dist
 RUN CGO_ENABLED=0 go build -o /out/gofaxportal ./cmd/portal
 
-FROM alpine:3.20
+FROM alpine:3.24
 # ghostscript: fax-accurate B&W previews of prepared documents.
 # imagemagick: tiff → PDF normalization (multi-page CCITT fax TIFFs).
 # ttf-dejavu: fallback fonts so gs can render PDFs with non-embedded fonts.
