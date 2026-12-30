@@ -139,13 +139,13 @@ var key = map[string]itemType{
 const eof = -1
 
 const (
-	defaultLeftDelim  = "{{"
-	defaultRightDelim = "}}"
-	leftComment       = "{*"
-	rightComment      = "*}"
-	leftTrimMarker    = "- "
-	rightTrimMarker   = " -"
-	trimMarkerLen     = Pos(len(leftTrimMarker))
+	defaultLeftDelim    = "{{"
+	defaultRightDelim   = "}}"
+	defaultLeftComment  = "{*"
+	defaultRightComment = "*}"
+	leftTrimMarker      = "- "
+	rightTrimMarker     = " -"
+	trimMarkerLen       = Pos(len(leftTrimMarker))
 )
 
 // stateFn represents the state of the scanner as a function that returns the next state.
@@ -165,6 +165,8 @@ type lexer struct {
 	lastType       itemType
 	leftDelim      string
 	rightDelim     string
+	leftComment    string
+	rightComment   string
 	trimRightDelim string
 }
 
@@ -174,6 +176,16 @@ func (l *lexer) setDelimiters(leftDelim, rightDelim string) {
 	}
 	if rightDelim != "" {
 		l.rightDelim = rightDelim
+		l.trimRightDelim = rightTrimMarker + rightDelim
+	}
+}
+
+func (l *lexer) setCommentDelimiters(leftDelim, rightDelim string) {
+	if leftDelim != "" {
+		l.leftComment = leftDelim
+	}
+	if rightDelim != "" {
+		l.rightComment = rightDelim
 	}
 }
 
@@ -191,8 +203,10 @@ func (l *lexer) next() rune {
 
 // peek returns but does not consume the next rune in the input.
 func (l *lexer) peek() rune {
+	w := l.width
 	r := l.next()
 	l.backup()
+	l.width = w
 	return r
 }
 
@@ -215,7 +229,7 @@ func (l *lexer) ignore() {
 
 // accept consumes the next rune if it's from the valid set.
 func (l *lexer) accept(valid string) bool {
-	if strings.IndexRune(valid, l.next()) >= 0 {
+	if strings.ContainsRune(valid, l.next()) {
 		return true
 	}
 	l.backup()
@@ -224,7 +238,7 @@ func (l *lexer) accept(valid string) bool {
 
 // acceptRun consumes a run of runes from the valid set.
 func (l *lexer) acceptRun(valid string) {
-	for strings.IndexRune(valid, l.next()) >= 0 {
+	for strings.ContainsRune(valid, l.next()) {
 	}
 	l.backup()
 }
@@ -266,6 +280,8 @@ func lex(name, input string, run bool) *lexer {
 		items:          make(chan item),
 		leftDelim:      defaultLeftDelim,
 		rightDelim:     defaultRightDelim,
+		leftComment:    defaultLeftComment,
+		rightComment:   defaultRightComment,
 		trimRightDelim: rightTrimMarker + defaultRightDelim,
 	}
 	if run {
@@ -288,9 +304,9 @@ func (l *lexer) run() {
 func lexText(l *lexer) stateFn {
 	for {
 		// without breaking the API, this seems like a reasonable workaround to correctly parse comments
-		i := strings.IndexByte(l.input[l.pos:], l.leftDelim[0])  // index of suspected left delimiter
-		ic := strings.IndexByte(l.input[l.pos:], leftComment[0]) // index of suspected left comment marker
-		if ic > -1 && ic < i {                                   // use whichever is lower for future lexing
+		i := strings.IndexByte(l.input[l.pos:], l.leftDelim[0])    // index of suspected left delimiter
+		ic := strings.IndexByte(l.input[l.pos:], l.leftComment[0]) // index of suspected left comment marker
+		if ic > -1 && ic < i {                                     // use whichever is lower for future lexing
 			i = ic
 		}
 		// if no token is found, skip till the end of template
@@ -313,7 +329,7 @@ func lexText(l *lexer) stateFn {
 				l.ignore()
 				return lexLeftDelim
 			}
-			if strings.HasPrefix(l.input[l.pos:], leftComment) {
+			if strings.HasPrefix(l.input[l.pos:], l.leftComment) {
 				if l.pos > l.start {
 					l.emit(itemText)
 				}
@@ -346,12 +362,12 @@ func lexLeftDelim(l *lexer) stateFn {
 
 // lexComment scans a comment. The left comment marker is known to be present.
 func lexComment(l *lexer) stateFn {
-	l.pos += Pos(len(leftComment))
-	i := strings.Index(l.input[l.pos:], rightComment)
+	l.pos += Pos(len(l.leftComment))
+	i := strings.Index(l.input[l.pos:], l.rightComment)
 	if i < 0 {
 		return l.errorf("unclosed comment")
 	}
-	l.pos += Pos(i + len(rightComment))
+	l.pos += Pos(i + len(l.rightComment))
 	l.ignore()
 	return lexText
 }

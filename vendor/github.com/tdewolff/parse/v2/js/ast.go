@@ -11,6 +11,7 @@ import (
 )
 
 var ErrInvalidJSON = fmt.Errorf("invalid JSON")
+var VariableIndexingThreshold = 16 // threshold for number of declared/undeclared variables in scope, above which the variable index map is filled
 
 type JSONer interface {
 	JSON(io.Writer) error
@@ -22,14 +23,14 @@ type AST struct {
 }
 
 func (ast AST) String() string {
-	s := ""
+	var s strings.Builder
 	for i, item := range ast.BlockStmt.List {
 		if i != 0 {
-			s += " "
+			s.WriteString(" ")
 		}
-		s += item.String()
+		s.WriteString(item.String())
 	}
-	return s
+	return s.String()
 }
 
 // JS writes JavaScript to writer.
@@ -55,13 +56,20 @@ func (ast AST) JSString() string {
 // JSON writes JSON to writer.
 func (ast AST) JSON(w io.Writer) error {
 	if 1 < len(ast.List) {
-		return ErrInvalidJSON
+		return fmt.Errorf("%v: JS must be a single statement", ErrInvalidJSON)
 	} else if len(ast.List) == 0 {
 		return nil
-	} else if expr, ok := ast.List[0].(*ExprStmt); !ok {
-		return ErrInvalidJSON
-	} else if val, ok := expr.Value.(JSONer); !ok {
-		return ErrInvalidJSON
+	}
+	exprStmt, ok := ast.List[0].(*ExprStmt)
+	if !ok {
+		return fmt.Errorf("%v: JS must be an expression statement", ErrInvalidJSON)
+	}
+	expr := exprStmt.Value
+	if group, ok := expr.(*GroupExpr); ok {
+		expr = group.X // allow parsing expr contained in group expr
+	}
+	if val, ok := expr.(JSONer); !ok {
+		return fmt.Errorf("%v: JS must be a valid JSON expression", ErrInvalidJSON)
 	} else {
 		return val.JSON(w)
 	}
@@ -84,6 +92,7 @@ type DeclType uint16
 const (
 	NoDecl       DeclType = iota // undeclared variables
 	VariableDecl                 // var
+	PrivateDecl                  // private class field
 	FunctionDecl                 // function
 	ArgumentDecl                 // function and method arguments
 	LexicalDecl                  // let, const, class
@@ -97,6 +106,8 @@ func (decl DeclType) String() string {
 		return "NoDecl"
 	case VariableDecl:
 		return "VariableDecl"
+	case PrivateDecl:
+		return "PrivateDecl"
 	case FunctionDecl:
 		return "FunctionDecl"
 	case ArgumentDecl:
@@ -170,19 +181,20 @@ func (vs VarsByUses) Less(i, j int) bool {
 type VarArray []*Var
 
 func (vs VarArray) String() string {
-	s := "["
+	var s strings.Builder
+	s.WriteString("[")
 	for i, v := range vs {
 		if i != 0 {
-			s += ", "
+			s.WriteString(", ")
 		}
 		links := 0
 		for v.Link != nil {
 			v = v.Link
 			links++
 		}
-		s += fmt.Sprintf("Var{%v %s %v %v}", v.Decl, string(v.Data), links, v.Uses)
+		s.WriteString(fmt.Sprintf("Var{%v %s %v %v}", v.Decl, string(v.Data), links, v.Uses))
 	}
-	return s + "]"
+	return s.String() + "]"
 }
 
 // Scope is a function or block scope with a list of variables declared and used.
@@ -190,10 +202,11 @@ type Scope struct {
 	Parent, Func   *Scope   // Parent is nil for global scope
 	Declared       VarArray // Link in Var are always nil
 	Undeclared     VarArray
+	VarIndices     map[string][]int // indices into Declared (index) and Undeclared (-index-1), only used with more than VariableIndexingThreshold
 	VarDecls       []*VarDecl
-	NumForDecls    uint16 // offset into Declared to mark variables used in for statements
-	NumFuncArgs    uint16 // offset into Declared to mark variables used in function arguments
-	NumArgUses     uint16 // offset into Undeclared to mark variables used in arguments
+	NumForDecls    int // offset into Declared to mark variables used in for statements
+	NumFuncArgs    int // offset into Declared to mark variables used in function arguments
+	NumArgUses     int // offset into Undeclared to mark variables used in arguments
 	IsGlobalOrFunc bool
 	HasWith        bool
 }
@@ -221,7 +234,7 @@ func (s *Scope) Declare(decl DeclType, name []byte) (*Var, bool) {
 	if v := s.findDeclared(name, true); v != nil {
 		// variable already declared, might be an error or a duplicate declaration
 		if (ArgumentDecl < v.Decl || FunctionDecl < decl) && v.Decl != ExprDecl {
-			// only allow (v.Decl,decl) of: (var|function|argument,var|function), (expr,*), any other combination is a syntax error
+			// only allow (v.Decl,decl) of: (var|private|function|argument,var|private|function), (expr,*), any other combination is a syntax error
 			return nil, false
 		}
 		if v.Decl == ExprDecl {
@@ -238,13 +251,26 @@ func (s *Scope) Declare(decl DeclType, name []byte) (*Var, bool) {
 	var v *Var
 	// reuse variable if previously used, as in:  a;var a
 	if decl != ArgumentDecl { // in case of function f(a=b,b), where the first b is different from the second
-		for i, uv := range s.Undeclared[s.NumArgUses:] {
-			// no need to evaluate v.Link as v.Data stays the same and Link is nil in the active scope
-			if 0 < uv.Uses && uv.Decl == NoDecl && bytes.Equal(name, uv.Data) {
+		if s.VarIndices != nil {
+			for _, index := range s.VarIndices[string(name)] {
+				if index < -s.NumArgUses {
+					// no need to evaluate v.Link as v.Data stays the same and Link is nil in the active scope
+					// must be NoDecl so that it can't be a var declaration that has been added
+					if uv := s.Undeclared[-index-1]; 0 < uv.Uses && uv.Decl == NoDecl {
+						v = uv
+						break
+					}
+				}
+			}
+		} else {
+			for i, uv := range s.Undeclared[s.NumArgUses:] {
+				// no need to evaluate v.Link as v.Data stays the same and Link is nil in the active scope
 				// must be NoDecl so that it can't be a var declaration that has been added
-				v = uv
-				s.Undeclared = append(s.Undeclared[:int(s.NumArgUses)+i], s.Undeclared[int(s.NumArgUses)+i+1:]...)
-				break
+				if 0 < uv.Uses && uv.Decl == NoDecl && bytes.Equal(name, uv.Data) {
+					v = uv
+					s.Undeclared = append(s.Undeclared[:s.NumArgUses+i], s.Undeclared[s.NumArgUses+i+1:]...)
+					break
+				}
 			}
 		}
 	}
@@ -255,7 +281,7 @@ func (s *Scope) Declare(decl DeclType, name []byte) (*Var, bool) {
 		v.Decl = decl
 	}
 	v.Uses++
-	s.Declared = append(s.Declared, v)
+	s.addDeclared(v)
 	for s != curScope {
 		curScope.AddUndeclared(v) // add variable declaration as used variable to the current scope
 		curScope = curScope.Parent
@@ -273,7 +299,7 @@ func (s *Scope) Use(name []byte) *Var {
 		if v == nil {
 			// add variable to the context list and to the scope's undeclared
 			v = &Var{name, nil, 0, NoDecl}
-			s.Undeclared = append(s.Undeclared, v)
+			s.addUndeclared(v)
 		}
 	}
 	v.Uses++
@@ -285,8 +311,22 @@ func (s *Scope) findDeclared(name []byte, skipForDeclared bool) *Var {
 	start := 0
 	if skipForDeclared {
 		// we skip the for initializer for declarations (only has effect for let/const)
-		start = int(s.NumForDecls)
+		start = s.NumForDecls
 	}
+	if s.VarIndices != nil {
+		indices := s.VarIndices[string(name)]
+		// reverse order to find the inner let first in `for(let a in []){let a; {a}}`
+		for i := len(indices) - 1; 0 <= i; i-- {
+			if start <= indices[i] {
+				return s.Declared[indices[i]]
+			} else if 0 <= indices[i] {
+				// in for
+				break
+			}
+		}
+		return nil
+	}
+
 	// reverse order to find the inner let first in `for(let a in []){let a; {a}}`
 	for i := len(s.Declared) - 1; start <= i; i-- {
 		v := s.Declared[i]
@@ -300,6 +340,17 @@ func (s *Scope) findDeclared(name []byte, skipForDeclared bool) *Var {
 
 // findUndeclared finds an undeclared variable in the current and contained scopes.
 func (s *Scope) findUndeclared(name []byte) *Var {
+	if s.VarIndices != nil {
+		for _, index := range s.VarIndices[string(name)] {
+			if index < 0 {
+				if v := s.Undeclared[-index-1]; 0 < v.Uses {
+					return v
+				}
+			}
+		}
+		return nil
+	}
+
 	for _, v := range s.Undeclared {
 		// no need to evaluate v.Link as v.Data stays the same and Link is nil in the active scope
 		if 0 < v.Uses && bytes.Equal(name, v.Data) {
@@ -312,46 +363,150 @@ func (s *Scope) findUndeclared(name []byte) *Var {
 // add undeclared variable to scope, this is called for the block scope when declaring a var in it
 func (s *Scope) AddUndeclared(v *Var) {
 	// don't add undeclared symbol if it's already there
-	for _, vorig := range s.Undeclared {
-		if v == vorig {
-			return
+	if s.VarIndices != nil {
+		for _, index := range s.VarIndices[string(v.Data)] {
+			if index < 0 {
+				if vorig := s.Undeclared[-index-1]; v == vorig {
+					return
+				}
+			}
+		}
+	} else {
+		for _, vorig := range s.Undeclared {
+			if v == vorig {
+				return
+			}
 		}
 	}
-	s.Undeclared = append(s.Undeclared, v) // add variable declaration as used variable to the current scope
+	s.addUndeclared(v) // add variable declaration as used variable to the current scope
+}
+
+func (s *Scope) buildVarIndices() {
+	s.VarIndices = make(map[string][]int, len(s.Declared)+len(s.Undeclared))
+	for index, v := range s.Declared {
+		s.VarIndices[string(v.Data)] = append(s.VarIndices[string(v.Data)], index)
+	}
+	for index, v := range s.Undeclared {
+		s.VarIndices[string(v.Data)] = append(s.VarIndices[string(v.Data)], -index-1)
+	}
+}
+
+func (s *Scope) addDeclared(vs ...*Var) {
+	s.Declared = append(s.Declared, vs...)
+	if s.VarIndices != nil {
+		offset := len(s.Declared) - len(vs)
+		for i, v := range vs {
+			s.VarIndices[string(v.Data)] = append(s.VarIndices[string(v.Data)], offset+i)
+		}
+	} else if VariableIndexingThreshold <= len(s.Declared)+len(s.Undeclared) {
+		s.buildVarIndices()
+	}
+}
+
+func (s *Scope) addUndeclared(vs ...*Var) {
+	s.Undeclared = append(s.Undeclared, vs...)
+	if s.VarIndices != nil {
+		offset := len(s.Undeclared) - len(vs) + 1
+		for i, v := range vs {
+			s.VarIndices[string(v.Data)] = append(s.VarIndices[string(v.Data)], -offset-i)
+		}
+	} else if VariableIndexingThreshold <= len(s.Declared)+len(s.Undeclared) {
+		s.buildVarIndices()
+	}
 }
 
 // MarkForStmt marks the declared variables in current scope as for statement initializer to distinguish from declarations in body.
 func (s *Scope) MarkForStmt() {
-	s.NumForDecls = uint16(len(s.Declared))
-	s.NumArgUses = uint16(len(s.Undeclared)) // ensures for different b's in for(var a in b){let b}
+	s.NumForDecls = len(s.Declared)
+	s.NumArgUses = len(s.Undeclared) // ensures for different b's in for(var a in b){let b}
 }
 
 // MarkFuncArgs marks the declared/undeclared variables in the current scope as function arguments.
 func (s *Scope) MarkFuncArgs() {
-	s.NumFuncArgs = uint16(len(s.Declared))
-	s.NumArgUses = uint16(len(s.Undeclared)) // ensures different b's in `function f(a=b){var b}`.
+	s.NumFuncArgs = len(s.Declared)
+	s.NumArgUses = len(s.Undeclared) // ensures different b's in `function f(a=b){var b}`.
 }
 
 // HoistUndeclared copies all undeclared variables of the current scope to the parent scope.
 func (s *Scope) HoistUndeclared() {
-	for i, vorig := range s.Undeclared {
+	// Remove reused declarations once the scope closes, keeping references to outer declarations.
+	if s.VarIndices != nil {
+		n := 0
+		numArgUses := s.NumArgUses
+	UndeclaredLoop:
+		for i, v := range s.Undeclared {
+			if v.Decl != NoDecl {
+				for _, index := range s.VarIndices[string(v.Data)] {
+					if 0 <= index && s.Declared[index] == v {
+						if i < numArgUses {
+							s.NumArgUses--
+						}
+						continue UndeclaredLoop
+					}
+				}
+			}
+			s.Undeclared[n] = v
+			n++
+		}
+		if n != len(s.Undeclared) {
+			s.Undeclared = s.Undeclared[:n]
+			s.buildVarIndices()
+		}
+	}
+	if s.Parent == nil {
+		return
+	}
+
+	hoist := make([]*Var, 0, len(s.Undeclared))
+Loop:
+	for j, vorig := range s.Undeclared {
 		// no need to evaluate vorig.Link as vorig.Data stays the same
 		if 0 < vorig.Uses && vorig.Decl == NoDecl {
-			if v := s.Parent.findDeclared(vorig.Data, false); v != nil {
-				// check if variable is declared in parent scope
-				v.Uses += vorig.Uses
-				vorig.Link = v
-				s.Undeclared[i] = v // point reference to existing var (to avoid many Link chains)
-			} else if v := s.Parent.findUndeclared(vorig.Data); v != nil {
-				// check if variable is already used before in parent scope
-				v.Uses += vorig.Uses
-				vorig.Link = v
-				s.Undeclared[i] = v // point reference to existing var (to avoid many Link chains)
-			} else {
+			if s.Parent.VarIndices != nil {
+				indices := s.Parent.VarIndices[string(vorig.Data)]
+				for i := len(indices) - 1; 0 <= i; i-- { // findDeclared
+					if 0 <= indices[i] {
+						v := s.Parent.Declared[indices[i]]
+						// check if variable is declared in parent scope
+						v.Uses += vorig.Uses
+						vorig.Link = v
+						s.Undeclared[j] = v // point reference to existing var (to avoid many Link chains)
+						continue Loop
+					}
+				}
+				for _, index := range indices { // findUndeclared
+					if index < 0 {
+						if v := s.Parent.Undeclared[-index-1]; 0 < v.Uses {
+							// check if variable is already used before in parent scope
+							v.Uses += vorig.Uses
+							vorig.Link = v
+							s.Undeclared[j] = v // point reference to existing var (to avoid many Link chains)
+							continue Loop
+						}
+					}
+				}
 				// add variable to the context list and to the scope's undeclared
-				s.Parent.Undeclared = append(s.Parent.Undeclared, vorig)
+				hoist = append(hoist, vorig)
+			} else {
+				if v := s.Parent.findDeclared(vorig.Data, false); v != nil {
+					// check if variable is declared in parent scope
+					v.Uses += vorig.Uses
+					vorig.Link = v
+					s.Undeclared[j] = v // point reference to existing var (to avoid many Link chains)
+				} else if v := s.Parent.findUndeclared(vorig.Data); v != nil {
+					// check if variable is already used before in parent scope
+					v.Uses += vorig.Uses
+					vorig.Link = v
+					s.Undeclared[j] = v // point reference to existing var (to avoid many Link chains)
+				} else {
+					// add variable to the context list and to the scope's undeclared
+					hoist = append(hoist, vorig)
+				}
 			}
 		}
+	}
+	if 0 < len(hoist) {
+		s.Parent.addUndeclared(hoist...)
 	}
 }
 
@@ -359,36 +514,67 @@ func (s *Scope) HoistUndeclared() {
 // Called when possible arrow func ends up being a parenthesized expression, scope is not further used.
 func (s *Scope) UndeclareScope() {
 	// look if the variable already exists in the parent scope, if so replace the Var pointer in original use
+	hoist := make([]*Var, 0, len(s.Undeclared))
+Loop:
 	for _, vorig := range s.Declared {
 		// no need to evaluate vorig.Link as vorig.Data stays the same, and Link is always nil in Declared
 		// vorig.Uses will be atleast 1
-		if v := s.Parent.findDeclared(vorig.Data, false); v != nil {
-			// check if variable has been declared in this scope
-			v.Uses += vorig.Uses
-			vorig.Link = v
-		} else if v := s.Parent.findUndeclared(vorig.Data); v != nil {
-			// check if variable is already used before in the current or lower scopes
-			v.Uses += vorig.Uses
-			vorig.Link = v
-		} else {
+		if s.Parent.VarIndices != nil {
+			indices := s.Parent.VarIndices[string(vorig.Data)]
+			for i := len(indices) - 1; 0 <= i; i-- { // findDeclared
+				if 0 <= indices[i] {
+					v := s.Parent.Declared[indices[i]]
+					// check if variable has been declared in this scope
+					v.Uses += vorig.Uses
+					vorig.Link = v
+					continue Loop
+				}
+			}
+			for _, index := range indices { // findUndeclared
+				if index < 0 {
+					if v := s.Parent.Undeclared[-index-1]; 0 < v.Uses {
+						// check if variable is already used before in the current or lower scopes
+						v.Uses += vorig.Uses
+						vorig.Link = v
+						continue Loop
+					}
+				}
+			}
 			// add variable to the context list and to the scope's undeclared
 			vorig.Decl = NoDecl
-			s.Parent.Undeclared = append(s.Parent.Undeclared, vorig)
+			hoist = append(hoist, vorig)
+		} else {
+			if v := s.Parent.findDeclared(vorig.Data, false); v != nil {
+				// check if variable has been declared in this scope
+				v.Uses += vorig.Uses
+				vorig.Link = v
+			} else if v := s.Parent.findUndeclared(vorig.Data); v != nil {
+				// check if variable is already used before in the current or lower scopes
+				v.Uses += vorig.Uses
+				vorig.Link = v
+			} else {
+				// add variable to the context list and to the scope's undeclared
+				vorig.Decl = NoDecl
+				hoist = append(hoist, vorig)
+			}
 		}
+	}
+	if 0 < len(hoist) {
+		s.Parent.addUndeclared(hoist...)
 	}
 	s.Declared = s.Declared[:0]
 	s.Undeclared = s.Undeclared[:0]
+	s.VarIndices = nil
 }
 
 // Unscope moves all declared variables of the current scope to the parent scope. Undeclared variables are already in the parent scope.
 func (s *Scope) Unscope() {
-	for _, vorig := range s.Declared {
-		// no need to evaluate vorig.Link as vorig.Data stays the same, and Link is always nil in Declared
-		// vorig.Uses will be atleast 1
-		s.Parent.Declared = append(s.Parent.Declared, vorig)
-	}
+	// no need to evaluate vorig.Link as vorig.Data stays the same, and Link is always nil in Declared
+	// vorig.Uses will be atleast 1
+	s.Parent.addDeclared(s.Declared...)
 	s.Declared = s.Declared[:0]
 	s.Undeclared = s.Undeclared[:0]
+	s.VarIndices = nil
 }
 
 ////////////////////////////////////////////////////////////////
@@ -430,8 +616,8 @@ func (n Comment) String() string {
 
 // JS writes JavaScript to writer.
 func (n Comment) JS(w io.Writer) {
-	if wi, ok := w.(Indenter); ok {
-		wi.w.Write(n.Value)
+	if wi, ok := w.(parse.Indenter); ok {
+		wi.Writer.Write(n.Value)
 	} else {
 		w.Write(n.Value)
 	}
@@ -444,11 +630,12 @@ type BlockStmt struct {
 }
 
 func (n BlockStmt) String() string {
-	s := "Stmt({"
+	var s strings.Builder
+	s.WriteString("Stmt({")
 	for _, item := range n.List {
-		s += " " + item.String()
+		s.WriteString(" " + item.String())
 	}
-	return s + " })"
+	return s.String() + " })"
 }
 
 // JS writes JavaScript to writer.
@@ -459,7 +646,7 @@ func (n BlockStmt) JS(w io.Writer) {
 	}
 
 	w.Write([]byte("{"))
-	wi := NewIndenter(w, 4)
+	wi := parse.NewIndenter(w, 4)
 	for _, item := range n.List {
 		wi.Write([]byte("\n"))
 		item.JS(wi)
@@ -497,7 +684,25 @@ func (n ExprStmt) String() string {
 
 // JS writes JavaScript to writer.
 func (n ExprStmt) JS(w io.Writer) {
-	n.Value.JS(w)
+	buf := &bytes.Buffer{}
+	wb := io.Writer(buf)
+	if wi, ok := w.(parse.Indenter); ok {
+		// make sure that buf is indenter if w is so as well
+		// this is to prevent newlines in literals from indenting
+		wb = parse.NewIndenter(wb, wi.Indent())
+		w = wi.Writer
+	}
+	n.Value.JS(wb)
+	expr := buf.Bytes()
+
+	group := bytes.HasPrefix(expr, []byte("let "))
+	if group {
+		w.Write([]byte("("))
+	}
+	w.Write(expr)
+	if group {
+		w.Write([]byte(")"))
+	}
 	w.Write([]byte(";"))
 }
 
@@ -696,14 +901,15 @@ type CaseClause struct {
 }
 
 func (n CaseClause) String() string {
-	s := " Clause(" + n.TokenType.String()
+	var s strings.Builder
+	s.WriteString(" Clause(" + n.TokenType.String())
 	if n.Cond != nil {
-		s += " " + n.Cond.String()
+		s.WriteString(" " + n.Cond.String())
 	}
 	for _, item := range n.List {
-		s += " " + item.String()
+		s.WriteString(" " + item.String())
 	}
-	return s + ")"
+	return s.String() + ")"
 }
 
 // JS writes JavaScript to writer.
@@ -715,7 +921,7 @@ func (n CaseClause) JS(w io.Writer) {
 		w.Write([]byte("default"))
 	}
 	w.Write([]byte(":"))
-	wi := NewIndenter(w, 4)
+	wi := parse.NewIndenter(w, 4)
 	for _, item := range n.List {
 		wi.Write([]byte("\n"))
 		item.JS(wi)
@@ -733,11 +939,12 @@ type SwitchStmt struct {
 }
 
 func (n SwitchStmt) String() string {
-	s := "Stmt(switch " + n.Init.String()
+	var s strings.Builder
+	s.WriteString("Stmt(switch " + n.Init.String())
 	for _, clause := range n.List {
-		s += clause.String()
+		s.WriteString(clause.String())
 	}
-	return s + ")"
+	return s.String() + ")"
 }
 
 // JS writes JavaScript to writer.
@@ -952,37 +1159,38 @@ type ImportStmt struct {
 }
 
 func (n ImportStmt) String() string {
-	s := "Stmt(import"
+	var s strings.Builder
+	s.WriteString("Stmt(import")
 	if n.Default != nil {
-		s += " " + string(n.Default)
+		s.WriteString(" " + string(n.Default))
 		if n.List != nil {
-			s += " ,"
+			s.WriteString(" ,")
 		}
 	}
 	if len(n.List) == 1 && len(n.List[0].Name) == 1 && n.List[0].Name[0] == '*' {
-		s += " " + n.List[0].String()
+		s.WriteString(" " + n.List[0].String())
 	} else if n.List != nil {
-		s += " {"
+		s.WriteString(" {")
 		for i, item := range n.List {
 			if i != 0 {
-				s += " ,"
+				s.WriteString(" ,")
 			}
 			if item.Binding != nil {
-				s += " " + item.String()
+				s.WriteString(" " + item.String())
 			}
 		}
-		s += " }"
+		s.WriteString(" }")
 	}
 	if n.Default != nil || n.List != nil {
-		s += " from"
+		s.WriteString(" from")
 	}
-	return s + " " + string(n.Module) + ")"
+	return s.String() + " " + string(n.Module) + ")"
 }
 
 // JS writes JavaScript to writer.
 func (n ImportStmt) JS(w io.Writer) {
-	if wi, ok := w.(Indenter); ok {
-		w = wi.w
+	if wi, ok := w.(parse.Indenter); ok {
+		w = wi.Writer
 	}
 	w.Write([]byte("import"))
 	if n.Default != nil {
@@ -1057,8 +1265,8 @@ func (n ExportStmt) String() string {
 
 // JS writes JavaScript to writer.
 func (n ExportStmt) JS(w io.Writer) {
-	if wi, ok := w.(Indenter); ok {
-		w = wi.w
+	if wi, ok := w.(parse.Indenter); ok {
+		w = wi.Writer
 	}
 	w.Write([]byte("export"))
 	if n.Decl != nil {
@@ -1105,8 +1313,8 @@ func (n DirectivePrologueStmt) String() string {
 
 // JS writes JavaScript to writer.
 func (n DirectivePrologueStmt) JS(w io.Writer) {
-	if wi, ok := w.(Indenter); ok {
-		w = wi.w
+	if wi, ok := w.(parse.Indenter); ok {
+		w = wi.Writer
 	}
 	w.Write(n.Value)
 	w.Write([]byte(";"))
@@ -1176,8 +1384,8 @@ func (n PropertyName) JS(w io.Writer) {
 		w.Write([]byte("]"))
 		return
 	}
-	if wi, ok := w.(Indenter); ok {
-		w = wi.w
+	if wi, ok := w.(parse.Indenter); ok {
+		w = wi.Writer
 	}
 	w.Write(n.Literal.Data)
 }
@@ -1189,22 +1397,23 @@ type BindingArray struct {
 }
 
 func (n BindingArray) String() string {
-	s := "["
+	var s strings.Builder
+	s.WriteString("[")
 	for i, item := range n.List {
 		if i != 0 {
-			s += ","
+			s.WriteString(",")
 		}
-		s += " " + item.String()
+		s.WriteString(" " + item.String())
 	}
 	if n.Rest != nil {
 		if len(n.List) != 0 {
-			s += ","
+			s.WriteString(",")
 		}
-		s += " ...Binding(" + n.Rest.String() + ")"
+		s.WriteString(" ...Binding(" + n.Rest.String() + ")")
 	} else if 0 < len(n.List) && n.List[len(n.List)-1].Binding == nil {
-		s += ","
+		s.WriteString(",")
 	}
-	return s + " ]"
+	return s.String() + " ]"
 }
 
 // JS writes JavaScript to writer.
@@ -1267,20 +1476,21 @@ type BindingObject struct {
 }
 
 func (n BindingObject) String() string {
-	s := "{"
+	var s strings.Builder
+	s.WriteString("{")
 	for i, item := range n.List {
 		if i != 0 {
-			s += ","
+			s.WriteString(",")
 		}
-		s += item.String()
+		s.WriteString(item.String())
 	}
 	if n.Rest != nil {
 		if len(n.List) != 0 {
-			s += ","
+			s.WriteString(",")
 		}
-		s += " ...Binding(" + string(n.Rest.Data) + ")"
+		s.WriteString(" ...Binding(" + string(n.Rest.Data) + ")")
 	}
-	return s + " }"
+	return s.String() + " }"
 }
 
 // JS writes JavaScript to writer.
@@ -1347,11 +1557,12 @@ type VarDecl struct {
 }
 
 func (n VarDecl) String() string {
-	s := "Decl(" + n.TokenType.String()
+	var s strings.Builder
+	s.WriteString("Decl(" + n.TokenType.String())
 	for _, item := range n.List {
-		s += " " + item.String()
+		s.WriteString(" " + item.String())
 	}
-	return s + ")"
+	return s.String() + ")"
 }
 
 // JS writes JavaScript to writer.
@@ -1373,20 +1584,21 @@ type Params struct {
 }
 
 func (n Params) String() string {
-	s := "Params("
+	var s strings.Builder
+	s.WriteString("Params(")
 	for i, item := range n.List {
 		if i != 0 {
-			s += ", "
+			s.WriteString(", ")
 		}
-		s += item.String()
+		s.WriteString(item.String())
 	}
 	if n.Rest != nil {
 		if len(n.List) != 0 {
-			s += ", "
+			s.WriteString(", ")
 		}
-		s += "...Binding(" + n.Rest.String() + ")"
+		s.WriteString("...Binding(" + n.Rest.String() + ")")
 	}
-	return s + ")"
+	return s.String() + ")"
 }
 
 // JS writes JavaScript to writer.
@@ -1453,6 +1665,29 @@ func (n FuncDecl) JS(w io.Writer) {
 	n.Body.JS(w)
 }
 
+// ClassElementName is either a private method/field or a property name for a method/field.
+type ClassElementName struct {
+	PropertyName
+	Private *Var // can be nil
+}
+
+func (n ClassElementName) String() string {
+	if n.Private != nil {
+		return n.Private.String()
+	} else {
+		return n.PropertyName.String()
+	}
+}
+
+// JS writes JavaScript to writer.
+func (n ClassElementName) JS(w io.Writer) {
+	if n.Private != nil {
+		n.Private.JS(w)
+	} else {
+		n.PropertyName.JS(w)
+	}
+}
+
 // MethodDecl is a method definition in a class declaration.
 type MethodDecl struct {
 	Static    bool
@@ -1460,7 +1695,7 @@ type MethodDecl struct {
 	Generator bool
 	Get       bool
 	Set       bool
-	Name      PropertyName
+	Name      ClassElementName
 	Params    Params
 	Body      BlockStmt
 }
@@ -1534,8 +1769,8 @@ func (n MethodDecl) JS(w io.Writer) {
 // Field is a field definition in a class declaration.
 type Field struct {
 	Static bool
-	Name   PropertyName
-	Init   IExpr
+	Name   ClassElementName
+	Init   IExpr // can be nil
 }
 
 func (n Field) String() string {
@@ -1597,20 +1832,22 @@ type ClassDecl struct {
 	Name    *Var  // can be nil
 	Extends IExpr // can be nil
 	List    []ClassElement
+	Scope   // for private elements
 }
 
 func (n ClassDecl) String() string {
-	s := "Decl(class"
+	var s strings.Builder
+	s.WriteString("Decl(class")
 	if n.Name != nil {
-		s += " " + string(n.Name.Data)
+		s.WriteString(" " + string(n.Name.Data))
 	}
 	if n.Extends != nil {
-		s += " extends " + n.Extends.String()
+		s.WriteString(" extends " + n.Extends.String())
 	}
 	for _, item := range n.List {
-		s += " " + item.String()
+		s.WriteString(" " + item.String())
 	}
-	return s + ")"
+	return s.String() + ")"
 }
 
 // JS writes JavaScript to writer.
@@ -1629,7 +1866,7 @@ func (n ClassDecl) JS(w io.Writer) {
 		return
 	}
 	w.Write([]byte(" {"))
-	wi := NewIndenter(w, 4)
+	wi := parse.NewIndenter(w, 4)
 	for _, item := range n.List {
 		wi.Write([]byte("\n"))
 		item.JS(wi)
@@ -1660,14 +1897,17 @@ func (n LiteralExpr) String() string {
 
 // JS writes JavaScript to writer.
 func (n LiteralExpr) JS(w io.Writer) {
-	if wi, ok := w.(Indenter); ok {
-		w = wi.w
+	if wi, ok := w.(parse.Indenter); ok {
+		w = wi.Writer
 	}
 	w.Write(n.Data)
 }
 
 // JSON writes JSON to writer.
 func (n LiteralExpr) JSON(w io.Writer) error {
+	if wi, ok := w.(parse.Indenter); ok {
+		w = wi.Writer
+	}
 	if n.TokenType == TrueToken || n.TokenType == FalseToken || n.TokenType == NullToken || n.TokenType == DecimalToken || n.TokenType == IntegerToken {
 		w.Write(n.Data)
 		return nil
@@ -1683,7 +1923,9 @@ func (n LiteralExpr) JSON(w io.Writer) error {
 		w.Write(data)
 		return nil
 	}
-	return ErrInvalidJSON
+	js := &strings.Builder{}
+	n.JS(js)
+	return fmt.Errorf("%v: literal expression is not valid JSON: %v", ErrInvalidJSON, js.String())
 }
 
 // Element is an array literal element.
@@ -1719,22 +1961,23 @@ type ArrayExpr struct {
 }
 
 func (n ArrayExpr) String() string {
-	s := "["
+	var s strings.Builder
+	s.WriteString("[")
 	for i, item := range n.List {
 		if i != 0 {
-			s += ", "
+			s.WriteString(", ")
 		}
 		if item.Value != nil {
 			if item.Spread {
-				s += "..."
+				s.WriteString("...")
 			}
-			s += item.Value.String()
+			s.WriteString(item.Value.String())
 		}
 	}
 	if 0 < len(n.List) && n.List[len(n.List)-1].Value == nil {
-		s += ","
+		s.WriteString(",")
 	}
-	return s + "]"
+	return s.String() + "]"
 }
 
 // JS writes JavaScript to writer.
@@ -1765,10 +2008,14 @@ func (n ArrayExpr) JSON(w io.Writer) error {
 			w.Write([]byte(", "))
 		}
 		if item.Value == nil || item.Spread {
-			return ErrInvalidJSON
+			js := &strings.Builder{}
+			n.JS(js)
+			return fmt.Errorf("%v: array literal is not valid JSON: %v", ErrInvalidJSON, js.String())
 		}
 		if val, ok := item.Value.(JSONer); !ok {
-			return ErrInvalidJSON
+			js := &strings.Builder{}
+			item.Value.JS(js)
+			return fmt.Errorf("%v: value is not valid JSON: %v", ErrInvalidJSON, js.String())
 		} else if err := val.JSON(w); err != nil {
 			return err
 		}
@@ -1783,7 +2030,7 @@ type Property struct {
 	// if Init is set then Value is IdentifierReference, otherwise it can also be MethodDefinition
 	Name   *PropertyName // can be nil
 	Spread bool
-	Value  IExpr
+	Value  IExpr // Var, MethodDecl, AssignExpr, or IdentExpr
 	Init   IExpr // can be nil
 }
 
@@ -1822,19 +2069,27 @@ func (n Property) JS(w io.Writer) {
 
 // JSON writes JSON to writer.
 func (n Property) JSON(w io.Writer) error {
-	if n.Name == nil || n.Name.Literal.TokenType != StringToken && n.Name.Literal.TokenType != IdentifierToken || n.Spread || n.Init != nil {
-		return ErrInvalidJSON
-	} else if n.Name.Literal.TokenType == IdentifierToken {
+	if n.Name == nil || n.Spread || n.Init != nil {
+		js := &strings.Builder{}
+		n.JS(js)
+		return fmt.Errorf("%v: property is not valid JSON: %v", ErrInvalidJSON, js.String())
+	} else if n.Name.Literal.TokenType == StringToken {
+		_ = n.Name.Literal.JSON(w)
+	} else if n.Name.Literal.TokenType == IdentifierToken || n.Name.Literal.TokenType == IntegerToken || n.Name.Literal.TokenType == DecimalToken {
 		w.Write([]byte(`"`))
 		w.Write(n.Name.Literal.Data)
 		w.Write([]byte(`"`))
 	} else {
-		_ = n.Name.Literal.JSON(w)
+		js := &strings.Builder{}
+		n.JS(js)
+		return fmt.Errorf("%v: property is not valid JSON: %v", ErrInvalidJSON, js.String())
 	}
 	w.Write([]byte(": "))
 
 	if val, ok := n.Value.(JSONer); !ok {
-		return ErrInvalidJSON
+		js := &strings.Builder{}
+		n.Value.JS(js)
+		return fmt.Errorf("%v: value is not valid JSON: %v", ErrInvalidJSON, js.String())
 	} else if err := val.JSON(w); err != nil {
 		return err
 	}
@@ -1847,14 +2102,15 @@ type ObjectExpr struct {
 }
 
 func (n ObjectExpr) String() string {
-	s := "{"
+	var s strings.Builder
+	s.WriteString("{")
 	for i, item := range n.List {
 		if i != 0 {
-			s += ", "
+			s.WriteString(", ")
 		}
-		s += item.String()
+		s.WriteString(item.String())
 	}
-	return s + "}"
+	return s.String() + "}"
 }
 
 // JS writes JavaScript to writer.
@@ -1910,23 +2166,23 @@ type TemplateExpr struct {
 }
 
 func (n TemplateExpr) String() string {
-	s := ""
+	var s strings.Builder
 	if n.Tag != nil {
-		s += n.Tag.String()
+		s.WriteString(n.Tag.String())
 		if n.Optional {
-			s += "?."
+			s.WriteString("?.")
 		}
 	}
 	for _, item := range n.List {
-		s += item.String()
+		s.WriteString(item.String())
 	}
-	return s + string(n.Tail)
+	return s.String() + string(n.Tail)
 }
 
 // JS writes JavaScript to writer.
 func (n TemplateExpr) JS(w io.Writer) {
-	if wi, ok := w.(Indenter); ok {
-		w = wi.w
+	if wi, ok := w.(parse.Indenter); ok {
+		w = wi.Writer
 	}
 	if n.Tag != nil {
 		n.Tag.JS(w)
@@ -1938,6 +2194,30 @@ func (n TemplateExpr) JS(w io.Writer) {
 		item.JS(w)
 	}
 	w.Write(n.Tail)
+}
+
+// JSON writes JSON to writer.
+func (n TemplateExpr) JSON(w io.Writer) error {
+	if wi, ok := w.(parse.Indenter); ok {
+		w = wi.Writer
+	}
+	if n.Tag != nil || len(n.List) != 0 {
+		js := &strings.Builder{}
+		n.JS(js)
+		return fmt.Errorf("%v: value is not valid JSON: %v", ErrInvalidJSON, js.String())
+	}
+
+	// allow template literal string to be converted to normal string (to allow for minified JS)
+	data := parse.Copy(n.Tail)
+	data = bytes.ReplaceAll(data, []byte("\n"), []byte("\\n"))
+	data = bytes.ReplaceAll(data, []byte("\r"), []byte("\\r"))
+	data = bytes.ReplaceAll(data, []byte("\\`"), []byte("`"))
+	data = bytes.ReplaceAll(data, []byte("\\$"), []byte("$"))
+	data = bytes.ReplaceAll(data, []byte(`"`), []byte(`\"`))
+	data[0] = '"'
+	data[len(data)-1] = '"'
+	w.Write(data)
+	return nil
 }
 
 // GroupExpr is a parenthesized expression.
@@ -1986,7 +2266,7 @@ func (n IndexExpr) JS(w io.Writer) {
 // DotExpr is a member/call expression, super property, or optional chain with a dot expression.
 type DotExpr struct {
 	X        IExpr
-	Y        LiteralExpr
+	Y        IExpr // LiteralExpr or Var
 	Prec     OpPrec
 	Optional bool
 }
@@ -2068,14 +2348,15 @@ type Args struct {
 }
 
 func (n Args) String() string {
-	s := "("
+	var s strings.Builder
+	s.WriteString("(")
 	for i, item := range n.List {
 		if i != 0 {
-			s += ", "
+			s.WriteString(", ")
 		}
-		s += item.String()
+		s.WriteString(item.String())
 	}
-	return s + ")"
+	return s.String() + ")"
 }
 
 // JS writes JavaScript to writer.
@@ -2118,6 +2399,7 @@ func (n NewExpr) JS(w io.Writer) {
 type CallExpr struct {
 	X        IExpr
 	Args     Args
+	Prec     OpPrec
 	Optional bool
 }
 
@@ -2177,8 +2459,17 @@ func (n UnaryExpr) JSON(w io.Writer) error {
 		w.Write([]byte("-"))
 		w.Write(lit.Data)
 		return nil
+	} else if n.Op == NotToken && lit.TokenType == IntegerToken && (lit.Data[0] == '0' || lit.Data[0] == '1') {
+		if lit.Data[0] == '0' {
+			w.Write([]byte("true"))
+		} else {
+			w.Write([]byte("false"))
+		}
+		return nil
 	}
-	return ErrInvalidJSON
+	js := &strings.Builder{}
+	n.JS(js)
+	return fmt.Errorf("%v: unary expression is not valid JSON: %v", ErrInvalidJSON, js.String())
 }
 
 // BinaryExpr is a binary expression.
@@ -2282,14 +2573,15 @@ type CommaExpr struct {
 }
 
 func (n CommaExpr) String() string {
-	s := "("
+	var s strings.Builder
+	s.WriteString("(")
 	for i, item := range n.List {
 		if i != 0 {
-			s += ","
+			s.WriteString(",")
 		}
-		s += item.String()
+		s.WriteString(item.String())
 	}
-	return s + ")"
+	return s.String() + ")"
 }
 
 // JS writes JavaScript to writer.

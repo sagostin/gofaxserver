@@ -17,6 +17,8 @@ const (
 	S2IndexHeader   = "s2idx\x00"
 	S2IndexTrailer  = "\x00xdi2s"
 	maxIndexEntries = 1 << 16
+	// If distance is less than this, we do not add the entry.
+	minIndexDist = 1 << 20
 )
 
 // Index represents an S2/Snappy index.
@@ -70,7 +72,11 @@ func (i *Index) add(compressedOffset, uncompressedOffset int64) error {
 			return fmt.Errorf("internal error: Earlier uncompressed received (%d > %d)", latest.uncompressedOffset, uncompressedOffset)
 		}
 		if latest.compressedOffset > compressedOffset {
-			return fmt.Errorf("internal error: Earlier compressed received (%d > %d)", latest.uncompressedOffset, uncompressedOffset)
+			return fmt.Errorf("internal error: Earlier compressed received (%d > %d)", latest.compressedOffset, compressedOffset)
+		}
+		if latest.uncompressedOffset+minIndexDist > uncompressedOffset {
+			// Only add entry if distance is large enough.
+			return nil
 		}
 	}
 	i.info = append(i.info, struct {
@@ -122,7 +128,7 @@ func (i *Index) Find(offset int64) (compressedOff, uncompressedOff int64, err er
 
 // reduce to stay below maxIndexEntries
 func (i *Index) reduce() {
-	if len(i.info) < maxIndexEntries && i.estBlockUncomp >= 1<<20 {
+	if len(i.info) < maxIndexEntries && i.estBlockUncomp >= minIndexDist {
 		return
 	}
 
@@ -132,7 +138,7 @@ func (i *Index) reduce() {
 	j := 0
 
 	// Each block should be at least 1MB, but don't reduce below 1000 entries.
-	for i.estBlockUncomp*(int64(removeN)+1) < 1<<20 && len(i.info)/(removeN+1) > 1000 {
+	for i.estBlockUncomp*(int64(removeN)+1) < minIndexDist && len(i.info)/(removeN+1) > 1000 {
 		removeN++
 	}
 	for idx := 0; idx < len(src); idx++ {
@@ -145,7 +151,7 @@ func (i *Index) reduce() {
 	i.estBlockUncomp += i.estBlockUncomp * int64(removeN)
 }
 
-func (i *Index) appendTo(b []byte, uncompTotal, compTotal int64) []byte {
+func (i *Index) appendTo(b []byte, compTotal, uncompTotal int64) []byte {
 	i.reduce()
 	var tmp [binary.MaxVarintLen64]byte
 
@@ -419,7 +425,7 @@ func IndexStream(r io.Reader) ([]byte, error) {
 		_, err := io.ReadFull(r, buf[:4])
 		if err != nil {
 			if err == io.EOF {
-				return i.appendTo(nil, i.TotalUncompressed, i.TotalCompressed), nil
+				return i.appendTo(nil, i.TotalCompressed, i.TotalUncompressed), nil
 			}
 			return nil, err
 		}
@@ -539,7 +545,9 @@ func (i *Index) JSON() []byte {
 // Returns nil if headers contains errors.
 // The returned slice references the provided slice.
 func RemoveIndexHeaders(b []byte) []byte {
-	const save = 4 + len(S2IndexHeader) + len(S2IndexTrailer) + 4
+	// Chunk content that is trimmed off below.
+	const minChunkLen = len(S2IndexHeader) + len(S2IndexTrailer) + 4
+	const save = skippableFrameHeader + minChunkLen
 	if len(b) <= save {
 		return nil
 	}
@@ -549,8 +557,9 @@ func RemoveIndexHeaders(b []byte) []byte {
 	chunkLen := int(b[1]) | int(b[2])<<8 | int(b[3])<<16
 	b = b[4:]
 
-	// Validate we have enough...
-	if len(b) < chunkLen {
+	// Validate we have enough, and that the chunk itself is long enough
+	// to hold what is trimmed off below.
+	if len(b) < chunkLen || chunkLen < minChunkLen {
 		return nil
 	}
 	b = b[:chunkLen]

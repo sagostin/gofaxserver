@@ -812,7 +812,7 @@ clients then continue using direct `:8080` access.
 
 ## Build & run
 
-Host builds use the same toolchain references as the container build: Node 20
+Host builds use the same toolchain references as the container build: Node 20.19+
 for the frontend and the Go version declared by `portal/go.mod` (currently Go
 1.26). Host-runtime conversion additionally needs Ghostscript and ImageMagick;
 DOC/DOCX needs Gotenberg.

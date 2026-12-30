@@ -1,5 +1,5 @@
 # Stage 1: Build the Go application
-FROM golang:1.24.1-bookworm AS builder
+FROM golang:1.26-bookworm AS builder
 
 # Configure Go proxy and set working directory
 ENV GOPROXY=https://proxy.golang.org,direct
