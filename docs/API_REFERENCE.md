@@ -826,7 +826,7 @@ curl -X POST http://<HOST>:8080/fax/send \
 }
 ```
 
-The PDF is converted to TIFF via Ghostscript (`gofaxserver/tiff.go:pdfToTiff`) and enqueued via `s.FaxJobRouting <- faxjob`.
+The document is rendered to a fax TIFF via Ghostscript (`gofaxserver/tiff.go:documentToTiff`; an uploaded TIFF first goes through ImageMagick) and enqueued via `s.FaxJobRouting <- faxjob`.
 
 ---
 

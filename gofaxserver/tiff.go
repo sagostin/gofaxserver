@@ -18,16 +18,19 @@
 package gofaxserver
 
 import (
+	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"github.com/google/uuid"
 	"gofaxserver/gofaxlib"
 	"io"
-	"mime/multipart"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 // tiffToPdf takes an input TIFF file path, converts it to a PDF using ImageMagick,
@@ -79,7 +82,36 @@ func countTiffPages(inputTiff string) (int, error) {
 	return pages, nil
 }
 
-func pdfToTiff(docID uuid.UUID, fileExtension string, file multipart.File, fileHeader *multipart.FileHeader) (fileName string, err error) {
+// detectContentType is http.DetectContentType plus TIFF, which the standard
+// library does not recognize (it reports application/octet-stream).
+func detectContentType(data []byte) string {
+	for _, sig := range []string{"II*\x00", "MM\x00*", "II+\x00", "MM\x00+"} { // classic, then BigTIFF
+		if bytes.HasPrefix(data, []byte(sig)) {
+			return "image/tiff"
+		}
+	}
+	return http.DetectContentType(data)
+}
+
+// uploadedTiffTimeout caps ImageMagick on an uploaded TIFF.
+const uploadedTiffTimeout = 90 * time.Second
+
+// uploadedTiffToPdf converts an uploaded TIFF to PDF. The explicit format
+// prefixes stop ImageMagick from choosing another decoder by content.
+func uploadedTiffToPdf(tiffPath, pdfPath string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), uploadedTiffTimeout)
+	defer cancel()
+	output, err := exec.CommandContext(ctx, "magick", "tiff:"+tiffPath, "pdf:"+pdfPath).CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("failed to read TIFF: %v, output: %s", err, truncateGSOutput(output))
+	}
+	return nil
+}
+
+// documentToTiff saves an uploaded PDF or TIFF and renders it to a fax-ready
+// TIFF. Ghostscript can't read TIFF, so those are converted to PDF first and
+// then share the same path, which also normalizes their size and resolution.
+func documentToTiff(docID uuid.UUID, fileExtension, contentType string, file io.Reader) (fileName string, err error) {
 	fileFormat := "temp_%s%s"
 
 	// Save uploaded file to a temporary location.
@@ -95,6 +127,16 @@ func pdfToTiff(docID uuid.UUID, fileExtension string, file multipart.File, fileH
 
 	if _, err = io.Copy(tmpFile, file); err != nil {
 		return "", errors.New("failed to save document: " + err.Error())
+	}
+
+	if contentType == "image/tiff" {
+		pdfFile := tempFile + ".pdf"
+		defer os.Remove(tempFile)
+		defer os.Remove(pdfFile)
+		if err := uploadedTiffToPdf(tempFile, pdfFile); err != nil {
+			return "", err
+		}
+		tempFile = pdfFile
 	}
 
 	// Determine output path for TIFF.

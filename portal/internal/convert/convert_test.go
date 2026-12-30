@@ -20,6 +20,7 @@ package convert
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"image"
@@ -326,5 +327,73 @@ func TestRenderPreviews(t *testing.T) {
 	}
 	if img.Bounds().Dx() != 1728 || img.Bounds().Dy() != 2156 {
 		t.Errorf("preview size = %v, want 1728x2156", img.Bounds())
+	}
+}
+
+// testTIFF builds an uncompressed 1-bit TIFF at standard fax resolution
+// (204x98 dpi, 1728x1078 = one Letter page) with one black band per page.
+func testTIFF(pages int) []byte {
+	const w, h = 1728, 1078
+	le := binary.LittleEndian
+	buf := []byte("II*\x00\x00\x00\x00\x00")
+	link := 4 // offset of the pointer to the next directory
+	for p := 0; p < pages; p++ {
+		pix := len(buf)
+		buf = append(buf, make([]byte, w/8*h)...)
+		for i := pix + w/8*100; i < pix+w/8*200; i++ {
+			buf[i] = 0xff
+		}
+		res := len(buf)
+		for _, v := range []uint32{204, 1, 98, 1} {
+			buf = le.AppendUint32(buf, v)
+		}
+		le.PutUint32(buf[link:], uint32(len(buf)))
+		tags := [][3]uint32{ // tag, type (3 short, 4 long, 5 rational), value
+			{256, 4, w}, {257, 4, h}, {258, 3, 1}, {259, 3, 1}, {262, 3, 0},
+			{273, 4, uint32(pix)}, {277, 3, 1}, {278, 4, h}, {279, 4, w / 8 * h},
+			{282, 5, uint32(res)}, {283, 5, uint32(res + 8)}, {296, 3, 2},
+		}
+		buf = le.AppendUint16(buf, uint16(len(tags)))
+		for _, t := range tags {
+			buf = le.AppendUint16(buf, uint16(t[0]))
+			buf = le.AppendUint16(buf, uint16(t[1]))
+			buf = le.AppendUint32(buf, 1)
+			buf = le.AppendUint32(buf, t[2])
+		}
+		link = len(buf)
+		buf = le.AppendUint32(buf, 0)
+	}
+	return buf
+}
+
+// TestConvertTIFF checks that a standard-resolution fax scan keeps its height:
+// the black band must sit where it was, not squashed toward the top.
+func TestConvertTIFF(t *testing.T) {
+	for _, bin := range []string{"magick", "gs"} {
+		if _, err := exec.LookPath(bin); err != nil {
+			t.Skip(bin + " not installed")
+		}
+	}
+	c := testConverter(t)
+	res, err := c.Convert(context.Background(), "scan.tif", testTIFF(2), Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Pages != 2 || len(res.Previews) != 2 {
+		t.Fatalf("pages = %d, previews = %d; want 2, 2", res.Pages, len(res.Previews))
+	}
+	img, err := png.Decode(bytes.NewReader(res.Previews[0]))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The band covers source rows 100-200 of 1078, so 200-400 of 2156.
+	for y, wantBlack := range map[int]bool{100: false, 220: true, 380: true, 500: false, 1500: false} {
+		r, _, _, _ := img.At(864, y).RGBA()
+		if (r == 0) != wantBlack {
+			t.Errorf("row %d black = %v, want %v", y, r == 0, wantBlack)
+		}
+	}
+	if _, err := c.Convert(context.Background(), "bad.tif", testTIFF(1)[:3000], Options{}); err == nil {
+		t.Error("damaged TIFF was accepted")
 	}
 }

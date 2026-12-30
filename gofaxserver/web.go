@@ -690,7 +690,7 @@ func (s *Server) handleDocumentUpload(ctx iris.Context) {
 		ctx.JSON(iris.Map{"error": "failed to read file header: " + err.Error()})
 		return
 	}
-	contentType := http.DetectContentType(buffer[:n])
+	contentType := detectContentType(buffer[:n])
 	allowedContentTypes := map[string]bool{
 		"application/pdf": true,
 		"image/tiff":      true,
@@ -710,10 +710,10 @@ func (s *Server) handleDocumentUpload(ctx iris.Context) {
 
 	docID := uuid.New()
 
-	tiff, err := pdfToTiff(docID, ext, file, fileHeader)
+	tiff, err := documentToTiff(docID, ext, contentType, file)
 	if err != nil {
 		ctx.StatusCode(iris.StatusInternalServerError)
-		ctx.JSON(iris.Map{"error": "failed to convert file using ghostscript: " + err.Error()})
+		ctx.JSON(iris.Map{"error": "failed to convert file: " + err.Error()})
 		return
 	}
 

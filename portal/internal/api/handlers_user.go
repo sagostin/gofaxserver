@@ -21,7 +21,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
-	"net/http"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -100,7 +99,7 @@ func (s *Server) handleSendFax(ctx iris.Context) {
 			ctx.JSON(map[string]string{"error": "unsupported file type (pdf, tif, tiff only — use the prepare flow for other formats)"})
 			return
 		}
-		if ct := http.DetectContentType(d); !allowedMIMEs[ct] {
+		if ct := detectContentType(d); !allowedMIMEs[ct] {
 			ctx.StatusCode(iris.StatusBadRequest)
 			ctx.JSON(map[string]string{"error": "unsupported content type: " + ct})
 			return

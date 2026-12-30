@@ -18,6 +18,7 @@
 package api
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -37,7 +38,7 @@ import (
 )
 
 // prepareMIMEs maps each allowed extension to the content types
-// http.DetectContentType may legitimately return for it. Stricter than the
+// detectContentType may legitimately return for it. Stricter than the
 // raw-send path: the extension and the sniffed bytes must agree.
 var prepareMIMEs = map[string][]string{
 	".pdf":  {"application/pdf"},
@@ -49,6 +50,17 @@ var prepareMIMEs = map[string][]string{
 	// docx is a ZIP container; doc is OLE2 compound storage.
 	".docx": {"application/zip"},
 	".doc":  {"application/x-ole-storage", "application/msword"},
+}
+
+// detectContentType is http.DetectContentType plus TIFF, which the standard
+// library does not recognize (it reports application/octet-stream).
+func detectContentType(data []byte) string {
+	for _, sig := range []string{"II*\x00", "MM\x00*", "II+\x00", "MM\x00+"} { // classic, then BigTIFF
+		if bytes.HasPrefix(data, []byte(sig)) {
+			return "image/tiff"
+		}
+	}
+	return http.DetectContentType(data)
 }
 
 func mimeAllowed(ext, sniffed string) bool {
@@ -128,7 +140,7 @@ func (s *Server) handlePrepareFax(ctx iris.Context) {
 		ctx.JSON(map[string]string{"error": "unsupported file type (pdf, tif, tiff, png, jpg, docx, doc)"})
 		return
 	}
-	if sn := http.DetectContentType(data); !mimeAllowed(ext, sn) {
+	if sn := detectContentType(data); !mimeAllowed(ext, sn) {
 		ctx.StatusCode(iris.StatusBadRequest)
 		ctx.JSON(map[string]string{"error": "file content does not match its extension (" + sn + ")"})
 		return
