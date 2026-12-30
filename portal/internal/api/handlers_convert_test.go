@@ -53,6 +53,22 @@ func TestMimeAllowed(t *testing.T) {
 	}
 }
 
+func TestDetectContentType(t *testing.T) {
+	for in, want := range map[string]string{
+		"II*\x00rest":  "image/tiff",
+		"MM\x00*rest":  "image/tiff",
+		"II+\x00rest":  "image/tiff",
+		"MM\x00+rest":  "image/tiff",
+		"%PDF-1.4":     "application/pdf",
+		"II":           "text/plain; charset=utf-8",
+		"\x00\x01\x02": "application/octet-stream",
+	} {
+		if got := detectContentType([]byte(in)); got != want {
+			t.Errorf("detectContentType(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
 // The prepare/preview routes live in the user realm and must reject
 // anonymous requests before touching storage (no converter configured on the
 // test server — a nil dereference here would be a regression).

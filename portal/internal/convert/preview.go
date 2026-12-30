@@ -76,13 +76,11 @@ func (c *Converter) renderPreviews(ctx context.Context, pdf []byte, pages int) (
 }
 
 // tiffToPDF converts a (possibly multi-page) TIFF to PDF via ImageMagick,
-// which handles CCITT fax compression natively. Density is pinned to fax
-// resolution so the PDF page size matches the scan geometry. Input and
-// output both travel over pipes.
+// which handles CCITT fax compression natively. Do not pass -density: it
+// replaces the file's own resolution, which squashes standard-resolution fax
+// scans (204x98) to half height. Input and output both travel over pipes.
 func (c *Converter) tiffToPDF(ctx context.Context, data []byte) ([]byte, error) {
-	pdf, err := runPiped(ctx, c.cfg.ImageMagickBin, data,
-		"tiff:-", "-units", "PixelsPerInch", "-density", "204x196", "pdf:-",
-	)
+	pdf, err := runPiped(ctx, c.cfg.ImageMagickBin, data, "tiff:-", "pdf:-")
 	if err != nil {
 		return nil, err
 	}

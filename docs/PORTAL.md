@@ -627,7 +627,7 @@ Engines per input type (`internal/convert`):
 |-------|--------|
 | `.png` / `.jpg` / `.jpeg` | pure-Go rasterization onto a US Letter page (1728×2156, fax geometry), embedded via fpdf |
 | `.docx` / `.doc` | **Gotenberg** sidecar container (LibreOffice), loopback-only |
-| `.tif` / `.tiff` | ImageMagick (multi-page CCITT fax TIFFs), pinned to 204×196 dpi |
+| `.tif` / `.tiff` | ImageMagick (multi-page CCITT fax TIFFs), at the file's own resolution |
 | `.pdf` | pass-through (validated + page-counted) |
 
 - **Image fit modes** — `constrain` (default: preserve aspect, white
