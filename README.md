@@ -94,9 +94,9 @@ Quick start (all containers on a Docker host — FreeSWITCH included):
 ```bash
 git clone <repo-url> gofaxserver && cd gofaxserver
 make setup    # seeds .env, config.json, volumes/ — never overwrites existing files
-$EDITOR .env config.json                          # DB creds must match; set SIGNALWIRE_TOKEN, api_key, psk
+$EDITOR .env config.json                          # DB creds must match; set api_key, psk
 $EDITOR volumes/freeswitch/vars.xml               # REQUIRED: sofia_ip = host LAN IP
-make fs-build # needs SIGNALWIRE_TOKEN (from .env or the environment)
+make fs-build # compiles FreeSWITCH from source (slow the first time)
 make up       # auto-builds the gofaxserver + portal images if missing
 ```
 

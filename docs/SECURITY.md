@@ -107,6 +107,17 @@ The portal exposes the same operations (audited) under
 **Admin → Security**, with live metrics (active bans, blocked hits,
 auto-unbans, firewall errors) and a ban/unban UI.
 
+## FreeSWITCH hardening
+
+- **Run FreeSWITCH 1.11.4 or newer.** Older versions have remotely
+  exploitable bugs; see
+  [INSTALLATION.md](INSTALLATION.md#upgrading-freeswitch-from-1111).
+- The example `fax` profile sets `enable-chat=false` (ignores SIP MESSAGE) and
+  `disable-transfer=true` (refuses SIP REFER). Remove `disable-transfer` only
+  if a PBX transfers calls through this profile.
+- `make fs-config` never overwrites a live config, so add both settings by hand
+  to deployments created before they were in the example.
+
 ## Operational notes
 
 - **Rollout**: start with `backend: "log-only"` to observe what *would* be
