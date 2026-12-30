@@ -36,10 +36,10 @@ day-2 work — adding customers, gateways, numbers — see
 
 | | **Path A — all containers** (recommended) | **Path B — FreeSWITCH on the host** |
 |---|---|---|
-| FreeSWITCH | Docker container (built from `examples/freeswitch/Dockerfile`) | Debian host service (SignalWire apt) |
+| FreeSWITCH | Docker container (compiled from source by `examples/freeswitch/Dockerfile`) | Debian host service (SignalWire apt) |
 | gofaxserver + PostgreSQL | Docker (`docker-compose.full.yml`) | Docker (`docker-compose.yml`) or bare-metal `.deb` |
 | Best for | New deployments, single node, simplest networking | Existing FreeSWITCH hosts, custom FS modules, SIP capture tooling on host |
-| SignalWire token needed | At image **build** time | At **apt** setup time |
+| SignalWire token needed | No | At **apt** setup time |
 
 Both paths use **host networking** for all containers: FreeSWITCH's ESL binds
 `127.0.0.1:8021` and the fax profile's dialplan points at
@@ -57,8 +57,8 @@ The portal is deployed the same way on top of either path
 - **OS**: Debian 12 (bookworm) recommended (any Docker-capable Linux works
   for Path A)
 - **Docker Engine 24+** with the Compose plugin
-- **SignalWire personal access token** — required to install FreeSWITCH
-  packages in *both* paths ([how to create one](https://developer.signalwire.com/freeswitch/FreeSWITCH-Explained/Installation/how-to-create-a-personal-access-token))
+- Path B only: **SignalWire personal access token** — required to install the
+  FreeSWITCH packages ([how to create one](https://developer.signalwire.com/freeswitch/FreeSWITCH-Explained/Installation/how-to-create-a-personal-access-token))
 - Path B bare-metal gofaxserver only: Go 1.22+ (build), ImageMagick 7+ and
   Ghostscript (PDF→TIFF conversion)
 
@@ -132,8 +132,6 @@ openssl rand -hex 32   # use for POSTGRES_PASSWORD
 - `POSTGRES_USER` / `POSTGRES_PASSWORD` / `POSTGRES_DB` — database
   credentials. **They must match `database.*` in `config.json`** (the samples
   intentionally differ — align them).
-- `SIGNALWIRE_TOKEN` — your SignalWire token (used only at image build time;
-  it is passed as a Docker build secret and never stored in the image).
 
 Edit `config.json` (see [Configuration](#configuration)):
 
@@ -191,19 +189,20 @@ cleanup](#fax-temp-storage--cleanup) for why this share exists.
 ### 4. Build and start
 
 ```bash
-make fs-build   # needs SIGNALWIRE_TOKEN (from .env or the environment)
+make fs-build   # compiles FreeSWITCH from source (slow the first time)
 make up         # docker compose -f docker-compose.full.yml up -d
 ```
 
-`make up` builds the gofaxserver and portal images automatically if they're
-missing; only FreeSWITCH needs the explicit pre-build because its image
-consumes `SIGNALWIRE_TOKEN` as a build secret. To rebuild app images after
+`make up` builds any missing image automatically; running `make fs-build`
+first just gets the slow FreeSWITCH compile out of the way. FreeSWITCH,
+sofia-sip and spandsp are pinned to exact commits in
+`examples/freeswitch/Dockerfile`, so security updates mean bumping those
+commits and rebuilding. To rebuild app images after
 code changes: `make docker-build portal-docker-build` (then `make up`).
 
 By hand:
 
 ```bash
-export SIGNALWIRE_TOKEN=your-token        # consumed as a build secret
 docker compose -f docker-compose.full.yml up -d --build
 ```
 
@@ -226,21 +225,40 @@ echo "machine freeswitch.signalwire.com login signalwire password $TOKEN" > /etc
 echo "deb [signed-by=/usr/share/keyrings/signalwire-freeswitch-repo.gpg] https://freeswitch.signalwire.com/repo/deb/debian-release/ $(lsb_release -sc) main" > /etc/apt/sources.list.d/freeswitch.list
 
 apt-get update
-apt-get install freeswitch freeswitch-mod-commands freeswitch-mod-dptools \
-    freeswitch-mod-event-socket freeswitch-mod-sofia freeswitch-mod-spandsp \
-    freeswitch-mod-tone-stream freeswitch-mod-db freeswitch-mod-syslog freeswitch-mod-logfile
 ```
 
-> **Note — pin mod_spandsp's stack to avoid a fax header regression.**
-> `freeswitch-mod-spandsp` 1.11.2+ (and any build linking `libspandsp4` /
-> spandsp 3.1.x) renders the outgoing fax page header stretched to twice its
-> correct width (freeswitch/spandsp commit `d9681c3` re-introduced `x_repeats`
-> in `header_row_read_handler()`; upstream issue
-> [freeswitch/spandsp#129](https://github.com/freeswitch/spandsp/issues/129),
-> open). The container image avoids this by pinning FreeSWITCH 1.11.1 +
-> `libspandsp3` — see the comment block at the top of
-> `examples/freeswitch/Dockerfile` for the exact version strings to pin with
-> `apt-get install pkg=version` on a host install.
+Build the patched `libspandsp4` first, from a gofaxserver checkout on this
+host (or another machine with the same Debian release and architecture):
+
+```bash
+apt-get install -y git build-essential debhelper dh-autoreconf autotools-dev \
+    doxygen docbook-xsl xsltproc libtiff-dev libjpeg-dev
+packaging/spandsp/build-deb.sh dist
+```
+
+Then install it together with FreeSWITCH:
+
+```bash
+apt-get install ./dist/libspandsp4_*.deb \
+    freeswitch freeswitch-mod-commands freeswitch-mod-dptools \
+    freeswitch-mod-event-socket freeswitch-mod-sofia freeswitch-mod-spandsp \
+    freeswitch-mod-tone-stream freeswitch-mod-db freeswitch-mod-syslog freeswitch-mod-logfile
+apt-mark hold libspandsp4
+```
+
+> **Use FreeSWITCH 1.11.4 or newer.** Older versions have remotely
+> exploitable bugs that matter on a fax server: CVE-2026-116779 (command
+> execution via SIP MESSAGE, fixed in 1.11.3), CVE-2026-116783 (T.38 memory
+> corruption, fixed in 1.11.2) and CVE-2026-115928 (SDP `a=crypto` overflow,
+> fixed in 1.11.2).
+
+> **Why the patched `libspandsp4`?** FreeSWITCH 1.11.2+ requires spandsp 3.1.x,
+> which draws the fax page header at double width, so the station ID and page
+> number fall off the page
+> ([freeswitch/spandsp#129](https://github.com/freeswitch/spandsp/issues/129)).
+> The container image builds the same package. The hold stops an upgrade from
+> replacing it; once a fixed spandsp is released, run
+> `apt-mark unhold libspandsp4` and upgrade normally.
 
 ### 2. Install the gofaxserver FreeSWITCH configuration
 
@@ -483,6 +501,35 @@ Do **not** include `temp_dir` in backups (transient, sensitive) — see
 
 ---
 
+## Upgrading FreeSWITCH from 1.11.1
+
+Earlier versions of this repo pinned FreeSWITCH 1.11.1, which has known
+remotely exploitable bugs. Upgrading interrupts calls, so drain faxes first.
+
+Your live FreeSWITCH config is a **copy** that is never overwritten, so add
+this to the `fax` profile's `<settings>` by hand (Path A:
+`volumes/freeswitch/autoload_configs/sofia.conf.xml`; Path B:
+`/etc/freeswitch/autoload_configs/sofia.conf.xml`):
+
+```xml
+<param name="enable-chat" value="false"/>
+<param name="disable-transfer" value="true"/>
+```
+
+`disable-transfer` refuses SIP REFER. Leave it out if a PBX transfers calls
+through this profile.
+
+- **Path A:** `make fs-build && make up`
+- **Path B:** remove any apt pins or holds on the 1.11.1 packages and
+  `libspandsp3`, follow [Path B step 1](#1-install-freeswitch-debian-12), then
+  `systemctl restart freeswitch`
+
+Then run the [verification](#post-install-verification) steps and send one
+standard and one fine resolution fax, checking that the header on the received
+page shows the date, name, station ID and page number.
+
+---
+
 ## Post-install verification
 
 Run these once after either path (substitute `docker exec freeswitch …` for
@@ -512,7 +559,15 @@ Run these once after either path (substitute `docker exec freeswitch …` for
 6. **Portal** (if deployed): `curl http://localhost:8081/portal/api/health`
    → `{"status":"ok"}`, log in, create an org, walk the
    [first-run smoke checklist](PORTAL.md#first-run-smoke-checklist).
-7. **End-to-end fax** — add a tenant/number/endpoint per
+7. **FreeSWITCH version, spandsp and SIP hardening**
+   ```bash
+   fs_cli -x version                                   # 1.11.4 or newer
+   dpkg-query -W libspandsp4                           # version contains "gofax"
+   grep -n enable-chat /etc/freeswitch/autoload_configs/sofia.conf.xml   # value="false"
+   ```
+   On Path A run these inside the container
+   (`docker exec freeswitch …`).
+8. **End-to-end fax** — add a tenant/number/endpoint per
    [SETUP.md](SETUP.md) (or via the portal), send a small PDF, and watch the
    job reach a terminal state; check inbound delivery the same way.
 
@@ -550,7 +605,7 @@ Run these once after either path (substitute `docker exec freeswitch …` for
 | One-way audio / no media | `sofia_ip` in `vars.xml` wrong, or RTP range 16384–32768/udp blocked |
 | Provisioning logs chown warnings | gofaxserver lacks permission for `gateway_config_chown` — run with `CAP_CHOWN` or clear the setting; files are still written |
 | Portal login silently fails over http:// | `PORTAL_COOKIE_SECURE=true` without TLS — set `false` for plain-HTTP testing |
-| FreeSWITCH image build fails at apt | Missing/expired `SIGNALWIRE_TOKEN` (build secret) |
+| SignalWire apt repo returns 401 (Path B) | Token rejected — create a **Personal Access Token** in your SignalWire Space, or contact SignalWire support |
 
 ## Where to go next (usage)
 

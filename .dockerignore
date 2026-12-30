@@ -20,5 +20,7 @@ testdata/
 scripts/
 debian/
 packaging/
+# ...except the spandsp build used by examples/freeswitch/Dockerfile
+!packaging/spandsp/
 gofaxserver.excalidraw
 .ruff_cache

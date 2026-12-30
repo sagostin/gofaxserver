@@ -1,0 +1,14 @@
+diff --git a/src/t4_tx.c b/src/t4_tx.c
+index bf5a091..f4a5c9f 100644
+--- a/src/t4_tx.c
++++ b/src/t4_tx.c
+@@ -1705,6 +1705,9 @@ static int header_row_read_handler(void *user_data, uint8_t buf[], size_t len)
+         break;
+     }
+     /*endswitch*/
++    /* Glyphs are already 16 pixels wide: scaling them in x overflows the page
++       width and truncates the header text. See freeswitch/spandsp#129. */
++    x_repeats = 1;
+     if (s->header_overlays_image)
+     {
+         /* Read and dump a row of the real image, allowing for the possibility

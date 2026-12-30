@@ -3,7 +3,7 @@
 # Quick start (all-containerized):
 #   make setup      # seed .env, config.json, volumes/ (never clobbers)
 #   $EDITOR .env config.json volumes/freeswitch/vars.xml
-#   make fs-build   # needs SIGNALWIRE_TOKEN in the environment (or .env)
+#   make fs-build   # compiles FreeSWITCH from source (slow the first time)
 #   make up         # auto-builds the gofaxserver + portal images if missing
 #
 # Portal + reverse proxy:
@@ -22,7 +22,7 @@ FS_CONFIG      := volumes/freeswitch
 FS_EXAMPLES    := examples/freeswitch
 GOFLAGS        :=
 
-# Pull SIGNALWIRE_TOKEN (and friends) out of .env if it exists.
+# Pull settings out of .env if it exists.
 ifneq (,$(wildcard .env))
   include .env
   export
@@ -44,7 +44,7 @@ help: ## List targets
 setup: env config dirs fs-config caddy-setup portal-env ## Full first-time bootstrap (env, config, volumes, FS config, Caddyfile, portal env)
 	@echo ""
 	@echo "Setup complete. Before 'make up':"
-	@echo "  1. Fill in .env (POSTGRES_PASSWORD, SIGNALWIRE_TOKEN, ...)"
+	@echo "  1. Fill in .env (POSTGRES_PASSWORD, ...)"
 	@echo "  2. Edit config.json"
 	@echo "  3. Set sofia_ip in $(FS_CONFIG)/vars.xml to this host's LAN IP"
 	@echo "  4. Caddyfile defaults to plain HTTP on :80; set a DNS name for HTTPS"
@@ -97,13 +97,7 @@ fs-config: ## Seed volumes/freeswitch from examples/freeswitch (never clobbers; 
 # split-host installs; everything else builds inside Docker.
 # ---------------------------------------------------------------------------
 
-fs-build: portal-env ## Build the FreeSWITCH image (requires SIGNALWIRE_TOKEN)
-	@if [[ -z "$${SIGNALWIRE_TOKEN}" ]]; then \
-		echo "SIGNALWIRE_TOKEN is not set."; \
-		echo "Get a token from https://id.signalwire.com (personal access token),"; \
-		echo "then put it in .env or: export SIGNALWIRE_TOKEN=..."; \
-		exit 1; \
-	fi
+fs-build: portal-env ## Build the FreeSWITCH image from source
 	$(COMPOSE) build freeswitch
 
 build: ## Build the gofaxserver binary to bin/

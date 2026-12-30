@@ -18,7 +18,7 @@
 #     host, avoiding NAT/port-range pain for RTP.
 #
 # Before starting (or just: make setup):
-#   1. cp sample.env .env  and fill it in (incl. SIGNALWIRE_TOKEN)
+#   1. cp sample.env .env  and fill it in
 #   2. cp config.json.sample config.json  and edit it
 #   3. cp -R examples/freeswitch volumes/freeswitch  (make fs-config)
 #   4. edit volumes/freeswitch/vars.xml  -> sofia_ip = this host's LAN IP
@@ -72,8 +72,6 @@ services:
     build:
       context: .
       dockerfile: examples/freeswitch/Dockerfile
-      secrets:
-        - signalwire_token
     image: gofaxserver-freeswitch:latest
     container_name: freeswitch
     volumes:
@@ -138,10 +136,6 @@ services:
       - caddy_config:/config
     network_mode: host
     restart: always
-
-secrets:
-  signalwire_token:
-    environment: SIGNALWIRE_TOKEN
 
 volumes:
   fs_data:
