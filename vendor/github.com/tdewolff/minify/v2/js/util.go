@@ -3,10 +3,12 @@ package js
 import (
 	"bytes"
 	"encoding/hex"
+	"slices"
 	stdStrconv "strconv"
 	"unicode/utf8"
 
 	"github.com/tdewolff/minify/v2"
+	"github.com/tdewolff/parse/v2"
 	"github.com/tdewolff/parse/v2/js"
 	"github.com/tdewolff/parse/v2/strconv"
 )
@@ -15,6 +17,11 @@ var (
 	spaceBytes                 = []byte(" ")
 	newlineBytes               = []byte("\n")
 	starBytes                  = []byte("*")
+	plusBytes                  = []byte("+")
+	plusPlusBytes              = []byte("++")
+	minMinBytes                = []byte("--")
+	expBytes                   = []byte("**")
+	bitOrBytes                 = []byte("|")
 	colonBytes                 = []byte(":")
 	semicolonBytes             = []byte(";")
 	commaBytes                 = []byte(",")
@@ -33,6 +40,7 @@ var (
 	equalBytes                 = []byte("=")
 	optChainBytes              = []byte("?.")
 	arrowBytes                 = []byte("=>")
+	notEqualBytes              = []byte("!=")
 	zeroBytes                  = []byte("0")
 	oneBytes                   = []byte("1")
 	letBytes                   = []byte("let")
@@ -73,8 +81,8 @@ var (
 	undefinedBytes             = []byte("undefined")
 	infinityBytes              = []byte("Infinity")
 	nullBytes                  = []byte("null")
-	voidZeroBytes              = []byte("void 0")
-	groupedVoidZeroBytes       = []byte("(void 0)")
+	zeroIndexBytes             = []byte("0[0]")
+	groupedZeroIndexBytes      = []byte("(0[0])")
 	oneDivZeroBytes            = []byte("1/0")
 	groupedOneDivZeroBytes     = []byte("(1/0)")
 	notZeroBytes               = []byte("!0")
@@ -82,20 +90,17 @@ var (
 	notOneBytes                = []byte("!1")
 	groupedNotOneBytes         = []byte("(!1)")
 	debuggerBytes              = []byte("debugger")
-	regExpScriptBytes          = []byte("/script>")
+	regExpScriptBytes          = []byte("/script")
+	regExpCommentBytes         = []byte("!--")
+	isNaNBytes                 = []byte("isNaN")
+	NumberBytes                = []byte("Number")
+	MathBytes                  = []byte("Math")
 )
 
 func isEmptyStmt(stmt js.IStmt) bool {
 	if stmt == nil {
 		return true
 	} else if _, ok := stmt.(*js.EmptyStmt); ok {
-		return true
-	} else if decl, ok := stmt.(*js.VarDecl); ok && decl.TokenType == js.ErrorToken {
-		for _, item := range decl.List {
-			if item.Default != nil {
-				return false
-			}
-		}
 		return true
 	} else if block, ok := stmt.(*js.BlockStmt); ok {
 		for _, item := range block.List {
@@ -209,6 +214,9 @@ var binaryLeftPrecMap = map[js.TokenType]js.OpPrec{
 	js.AndToken:        js.OpAnd,
 	js.OrToken:         js.OpOr,
 	js.NullishToken:    js.OpBitOr, // or OpCoalesce
+	js.AndEqToken:      js.OpLHS,
+	js.OrEqToken:       js.OpLHS,
+	js.NullishEqToken:  js.OpLHS,
 	js.CommaToken:      js.OpExpr,
 }
 
@@ -251,6 +259,9 @@ var binaryRightPrecMap = map[js.TokenType]js.OpPrec{
 	js.AndToken:        js.OpAnd,   // changes order in AST but not in execution
 	js.OrToken:         js.OpOr,    // changes order in AST but not in execution
 	js.NullishToken:    js.OpBitOr, // or OpCoalesce
+	js.AndEqToken:      js.OpAssign,
+	js.OrEqToken:       js.OpAssign,
+	js.NullishEqToken:  js.OpAssign,
 	js.CommaToken:      js.OpAssign,
 }
 
@@ -337,7 +348,7 @@ func exprPrec(i js.IExpr) js.OpPrec {
 	case *js.NewTargetExpr, *js.ImportMetaExpr:
 		return js.OpMember
 	case *js.CallExpr:
-		return js.OpCall
+		return expr.Prec
 	case *js.CondExpr, *js.YieldExpr, *js.ArrowFunc:
 		return js.OpAssign
 	case *js.GroupExpr:
@@ -349,23 +360,23 @@ func exprPrec(i js.IExpr) js.OpPrec {
 func hasSideEffects(i js.IExpr) bool {
 	// assume that variable usage and that the index operator themselves have no side effects
 	switch expr := i.(type) {
-	case *js.Var, *js.LiteralExpr, *js.FuncDecl, *js.ClassDecl, *js.ArrowFunc, *js.NewTargetExpr, *js.ImportMetaExpr:
+	case *js.Var:
+		return true
+	case *js.LiteralExpr, *js.FuncDecl, *js.ClassDecl, *js.ArrowFunc, *js.NewTargetExpr, *js.ImportMetaExpr:
 		return false
 	case *js.NewExpr, *js.CallExpr, *js.YieldExpr:
 		return true
 	case *js.GroupExpr:
 		return hasSideEffects(expr.X)
 	case *js.DotExpr:
-		return hasSideEffects(expr.X)
+		return true
 	case *js.IndexExpr:
-		return hasSideEffects(expr.X) || hasSideEffects(expr.Y)
+		return true
 	case *js.CondExpr:
 		return hasSideEffects(expr.Cond) || hasSideEffects(expr.X) || hasSideEffects(expr.Y)
 	case *js.CommaExpr:
-		for _, item := range expr.List {
-			if hasSideEffects(item) {
-				return true
-			}
+		if slices.ContainsFunc(expr.List, hasSideEffects) {
+			return true
 		}
 	case *js.ArrayExpr:
 		for _, item := range expr.List {
@@ -397,7 +408,10 @@ func hasSideEffects(i js.IExpr) bool {
 		}
 		return hasSideEffects(expr.X)
 	case *js.BinaryExpr:
-		return binaryOpPrecMap[expr.Op] == js.OpAssign
+		if binaryOpPrecMap[expr.Op] == js.OpAssign {
+			return true
+		}
+		return hasSideEffects(expr.X) || hasSideEffects(expr.Y)
 	}
 	return true
 }
@@ -827,16 +841,19 @@ func (m *jsMinifier) optimizeCondExpr(expr *js.CondExpr, prec js.OpPrec) js.IExp
 	} else if isEqualExpr(expr.X, expr.Y) {
 		// if true and false bodies are equal
 		return groupExpr(&js.CommaExpr{[]js.IExpr{expr.Cond, expr.X}}, prec)
-	} else if nullishExpr, ok := toNullishExpr(expr); ok && m.o.minVersion(2020) {
-		// no need to check whether left/right need to add groups, as the space saving is always more
-		return nullishExpr
 	} else {
+		if m.o.minVersion(2020) {
+			if nullishExpr, ok := toNullishExpr(expr); ok {
+				// no need to check whether left/right need to add groups, as the space saving is always more
+				return nullishExpr
+			}
+		}
 		callX, isCallX := expr.X.(*js.CallExpr)
 		callY, isCallY := expr.Y.(*js.CallExpr)
 		if isCallX && isCallY && len(callX.Args.List) == 1 && len(callY.Args.List) == 1 && !callX.Args.List[0].Rest && !callY.Args.List[0].Rest && isEqualExpr(callX.X, callY.X) {
 			expr.X = callX.Args.List[0].Value
 			expr.Y = callY.Args.List[0].Value
-			return &js.CallExpr{callX.X, js.Args{[]js.Arg{{expr, false}}}, false} // recompress the conditional expression inside
+			return &js.CallExpr{callX.X, js.Args{[]js.Arg{{expr, false}}}, js.OpCall, false} // recompress the conditional expression inside
 		}
 
 		// shorten when true and false bodies are true and false
@@ -929,7 +946,7 @@ func mergeBinaryExpr(expr *js.BinaryExpr) {
 	}
 }
 
-func minifyString(b []byte, allowTemplate bool) []byte {
+func minifyString(b []byte, allowTemplate, escapeHTML bool) []byte {
 	if len(b) < 3 {
 		return []byte("\"\"")
 	}
@@ -950,10 +967,10 @@ func minifyString(b []byte, allowTemplate bool) []byte {
 		} else if b[i] == '$' && i+1 < len(b) && b[i+1] == '{' {
 			dollarSigns++
 		} else if b[i] == '\\' && i+1 < len(b) {
-			if b[i+1] == 'n' || b[i+1] == 'r' {
+			if b[i+1] == 'n' {
 				newlines++
 			} else if '1' <= b[i+1] && b[i+1] <= '9' && i+2 < len(b) {
-				if b[i+1] == '1' && (b[i+2] == '2' || b[i+2] == '5') {
+				if b[i+1] == '1' && b[i+2] == '2' {
 					newlines++
 				} else if b[i+1] == '4' && b[i+2] == '2' {
 					doubleQuotes++
@@ -963,7 +980,7 @@ func minifyString(b []byte, allowTemplate bool) []byte {
 					backtickQuotes++
 				}
 			} else if b[i+1] == 'x' && i+3 < len(b) {
-				if b[i+2] == '0' && (b[i+3]|0x20 == 'a' || b[i+3]|0x20 == 'd') {
+				if b[i+2] == '0' && b[i+3]|0x20 == 'a' {
 					newlines++
 				} else if b[i+2] == '2' && b[i+3] == '2' {
 					doubleQuotes++
@@ -973,7 +990,7 @@ func minifyString(b []byte, allowTemplate bool) []byte {
 					backtickQuotes++
 				}
 			} else if b[i+1] == 'u' && i+5 < len(b) && b[i+2] == '0' && b[i+3] == '0' {
-				if b[i+4] == '0' && (b[i+5]|0x20 == 'a' || b[i+5]|0x20 == 'd') {
+				if b[i+4] == '0' && b[i+5]|0x20 == 'a' {
 					newlines++
 				} else if b[i+4] == '2' && b[i+5] == '2' {
 					doubleQuotes++
@@ -987,7 +1004,7 @@ func minifyString(b []byte, allowTemplate bool) []byte {
 				for j < len(b) && b[j] == '0' {
 					j++
 				}
-				if j+1 < len(b) && (b[j]|0x20 == 'a' || b[j]|0x20 == 'd') && b[j+1] == '}' {
+				if j+1 < len(b) && b[j]|0x20 == 'a' && b[j+1] == '}' {
 					newlines++
 				} else if j+2 < len(b) && b[j+2] == '}' {
 					if b[j] == '2' && b[j+1] == '2' {
@@ -1016,17 +1033,17 @@ func minifyString(b []byte, allowTemplate bool) []byte {
 	b[len(b)-1] = quote
 
 	// strip unnecessary escapes
-	return replaceEscapes(b, quote, 1, 1)
+	return replaceEscapes(b, quote, 1, 1, escapeHTML)
 }
 
-func replaceEscapes(b []byte, quote byte, prefix, suffix int) []byte {
+func replaceEscapes(b []byte, quote byte, prefix, suffix int, escapeHTML bool) []byte {
 	// strip unnecessary escapes
 	j := 0
 	start := 0
 	for i := prefix; i < len(b)-suffix; i++ {
 		if c := b[i]; c == '\\' {
 			c = b[i+1]
-			if c == quote || c == '\\' || quote != '`' && (c == 'n' || c == 'r') || c == '0' && (len(b)-suffix <= i+2 || b[i+2] < '0' || '7' < b[i+2]) {
+			if c == quote || c == '\\' || c == 'r' || quote != '`' && c == 'n' || c == '0' && (len(b)-suffix <= i+2 || b[i+2] < '0' || '7' < b[i+2]) {
 				// keep escape sequence
 				i++
 				continue
@@ -1047,7 +1064,7 @@ func replaceEscapes(b []byte, quote byte, prefix, suffix int) []byte {
 					// hexadecimal escapes
 					_, _ = hex.Decode(b[i:i+1:i+1], b[i+2:i+4])
 					n = 4
-					if b[i] == '\\' || b[i] == quote || quote != '`' && (b[i] == '\n' || b[i] == '\r') || b[i] == 0 {
+					if b[i] == '\\' || b[i] == quote || b[i] == '\r' || quote != '`' && b[i] == '\n' || b[i] == 0 {
 						if b[i] == '\n' {
 							b[i+1] = 'n'
 						} else if b[i] == '\r' {
@@ -1104,7 +1121,7 @@ func replaceEscapes(b []byte, quote byte, prefix, suffix int) []byte {
 						i += 4
 						n -= 4
 					}
-				} else if quote == '`' || num != 10 && num != 13 {
+				} else if num != 13 && (quote == '`' || num != 10) {
 					// decode unicode character to UTF-8 and put at the end of the escape sequence
 					// then skip the first part of the escape sequence until the decoded character
 					m := utf8.RuneLen(rune(num))
@@ -1141,7 +1158,7 @@ func replaceEscapes(b []byte, quote byte, prefix, suffix int) []byte {
 					}
 				}
 				b[i] = num
-				if num == 0 || num == '\\' || num == quote || quote != '`' && (num == '\n' || num == '\r') {
+				if num == 0 || num == '\\' || num == quote || num == '\r' || quote != '`' && num == '\n' {
 					if num == 0 {
 						b[i+1] = '0'
 					} else if num == '\n' {
@@ -1159,9 +1176,6 @@ func replaceEscapes(b []byte, quote byte, prefix, suffix int) []byte {
 				n--
 			} else if quote == '`' && c == 'n' {
 				b[i] = '\n'
-				i++
-			} else if quote == '`' && c == 'r' {
-				b[i] = '\r'
 				i++
 			} else if c == 't' {
 				b[i] = '\t'
@@ -1197,28 +1211,25 @@ func replaceEscapes(b []byte, quote byte, prefix, suffix int) []byte {
 				i++
 				b[i] = c // was overwritten above
 			}
-		} else if c == '<' && 9 <= len(b)-1-i {
-			if b[i+1] == '\\' && 10 <= len(b)-1-i && bytes.Equal(b[i+2:i+10], []byte("/script>")) {
-				i += 9
-			} else if bytes.Equal(b[i+1:i+9], []byte("/script>")) {
-				i++
-				if j < start {
-					// avoid append
-					j += copy(b[j:], b[start:i])
-					b[j] = '\\'
-					j++
-					start = i
-				} else {
-					b = append(append(b[:i], '\\'), b[i:]...)
-					i++
-					b[i] = '/' // was overwritten above
-				}
-			}
 		}
 	}
 	if start != 0 {
 		j += copy(b[j:], b[start:])
-		return b[:j]
+		b = b[:j]
+	}
+	if escapeHTML {
+		// TODO: not optimised, integrate above?
+		for i := 0; i < len(b); i++ {
+			if b[i] == '<' {
+				if i+3 < len(b) && bytes.Equal(b[i+1:i+4], []byte("!--")) {
+					b = append(append(b[:i+1], '\\'), b[i+1:]...)
+					b[i+2] = '!' // war overwritten above
+				} else if i+7 < len(b) && parse.EqualFold(b[i+1:i+8], []byte("/script")) {
+					b = append(append(b[:i+1], '\\'), b[i+1:]...)
+					b[i+2] = '/' // war overwritten above
+				}
+			}
+		}
 	}
 	return b
 }
@@ -1311,7 +1322,7 @@ var regexpClassEscapeTable = [256]bool{
 	false, false, false, false, false, false, false, false,
 }
 
-func minifyRegExp(b []byte) []byte {
+func minifyRegExp(b []byte, escapeHTML bool) []byte {
 	inClass := false
 	afterDash := 0
 	iClass := 0
@@ -1346,10 +1357,25 @@ func minifyRegExp(b []byte) []byte {
 			iClass = i
 		} else if inClass && b[i] == ']' {
 			inClass = false
-		} else if b[i] == '/' {
-			break
 		} else if inClass && 2 < afterDash && b[i] == '-' {
 			afterDash = 0
+		}
+	}
+	if escapeHTML {
+		// /[</script]/ => /[<\/script]/
+		// /<!--/ => /<\!--/
+		for i := 0; i < len(b); i++ {
+			if b[i] == '<' {
+				if i+4 <= len(b) && bytes.Equal(b[i+1:i+4], regExpCommentBytes) {
+					b = append(b[:i+2], b[i+1:]...)
+					b[i+1] = '\\'
+					i += 3
+				} else if i+8 <= len(b) && parse.EqualFold(b[i+1:i+8], regExpScriptBytes) {
+					b = append(b[:i+2], b[i+1:]...)
+					b[i+1] = '\\'
+					i += 9
+				}
+			}
 		}
 	}
 	return b
@@ -1368,19 +1394,20 @@ func removeUnderscoresAndSuffix(b []byte) ([]byte, bool) {
 	return b, false
 }
 
-func decimalNumber(b []byte, prec int) []byte {
-	var suffix bool
-	b, suffix = removeUnderscoresAndSuffix(b)
+func decimalNumber(num []byte, prec int) []byte {
+	b, suffix := removeUnderscoresAndSuffix(num)
 	if suffix {
 		return append(b, 'n')
 	}
 	return minify.Number(b, prec)
 }
 
-func binaryNumber(b []byte, prec int) []byte {
-	var suffix bool
-	b, suffix = removeUnderscoresAndSuffix(b)
+func binaryNumber(num []byte, prec int) []byte {
+	b, suffix := removeUnderscoresAndSuffix(num)
 	if len(b) <= 2 || 65 < len(b) {
+		if suffix {
+			return append(b, 'n')
+		}
 		return b
 	}
 	var n int64
@@ -1401,10 +1428,12 @@ func binaryNumber(b []byte, prec int) []byte {
 	return minify.Number(b, prec)
 }
 
-func octalNumber(b []byte, prec int) []byte {
-	var suffix bool
-	b, suffix = removeUnderscoresAndSuffix(b)
+func octalNumber(num []byte, prec int) []byte {
+	b, suffix := removeUnderscoresAndSuffix(num)
 	if len(b) <= 2 || 23 < len(b) {
+		if suffix {
+			return append(b, 'n')
+		}
 		return b
 	}
 	var n int64
@@ -1425,10 +1454,12 @@ func octalNumber(b []byte, prec int) []byte {
 	return minify.Number(b, prec)
 }
 
-func hexadecimalNumber(b []byte, prec int) []byte {
-	var suffix bool
-	b, suffix = removeUnderscoresAndSuffix(b)
+func hexadecimalNumber(num []byte, prec int) []byte {
+	b, suffix := removeUnderscoresAndSuffix(num)
 	if len(b) <= 2 || 12 < len(b) || len(b) == 12 && ('D' < b[2] && b[2] <= 'F' || 'd' < b[2]) {
+		if suffix {
+			return append(b, 'n')
+		}
 		return b
 	}
 	var n int64

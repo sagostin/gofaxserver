@@ -57,9 +57,8 @@ func (renderer RendererFunc) Render(r *Runtime) {
 }
 
 type escapeeWriter struct {
-	Writer  io.Writer
-	escapee SafeWriter
-	set     *Set
+	Writer io.Writer
+	set    *Set
 }
 
 func (w *escapeeWriter) Write(b []byte) (int, error) {
@@ -75,7 +74,8 @@ func (w *escapeeWriter) Write(b []byte) (int, error) {
 type Runtime struct {
 	*escapeeWriter
 	*scope
-	content func(*Runtime, Expression)
+	content      func(*Runtime, Expression)
+	includeDepth int
 
 	context reflect.Value
 }
@@ -110,9 +110,9 @@ func (s scope) sortedBlocks() []string {
 
 // YieldBlock yields a block in the current context, will panic if the context is not available
 func (st *Runtime) YieldBlock(name string, context interface{}) {
-	block, has := st.getBlock(name)
+	block, found := st.getBlock(name)
 
-	if has == false {
+	if !found {
 		panic(fmt.Errorf("Block %q was not found!!", name))
 	}
 
@@ -126,11 +126,11 @@ func (st *Runtime) YieldBlock(name string, context interface{}) {
 	st.executeList(block.List)
 }
 
-func (st *scope) getBlock(name string) (block *BlockNode, has bool) {
-	block, has = st.blocks[name]
-	for !has && st.parent != nil {
+func (st *scope) getBlock(name string) (block *BlockNode, found bool) {
+	block, found = st.blocks[name]
+	for !found && st.parent != nil {
 		st = st.parent
-		block, has = st.blocks[name]
+		block, found = st.blocks[name]
 	}
 	return
 }
@@ -543,16 +543,16 @@ func (st *Runtime) executeList(list *ListNode) (returnValue reflect.Value) {
 					st.content(st, node.Expression)
 				}
 			} else {
-				block, has := st.getBlock(node.Name)
-				if has == false || block == nil {
-					node.errorf("unresolved block %q!!", node.Name)
+				block, found := st.getBlock(node.Name)
+				if !found || block == nil {
+					node.errorf("unresolved block %q!", node.Name)
 				}
 				st.executeYieldBlock(block, block.Parameters, node.Parameters, node.Expression, node.Content)
 			}
 		case NodeBlock:
 			node := node.(*BlockNode)
-			block, has := st.getBlock(node.Name)
-			if has == false {
+			block, found := st.getBlock(node.Name)
+			if !found {
 				block = node
 			}
 			st.executeYieldBlock(block, block.Parameters, block.Parameters, block.Expression, block.Content)
@@ -575,7 +575,7 @@ func (st *Runtime) executeTry(try *TryNode) (returnValue reflect.Value) {
 	defer func() {
 		r := recover()
 
-		// copy buffered render output to writer only if no panic occured
+		// copy buffered render output to writer only if no panic occurred
 		if r == nil {
 			io.Copy(writer, buf)
 		} else {
@@ -602,6 +602,12 @@ func (st *Runtime) executeTry(try *TryNode) (returnValue reflect.Value) {
 }
 
 func (st *Runtime) executeInclude(node *IncludeNode) (returnValue reflect.Value) {
+	if st.includeDepth >= 100_000 {
+		node.errorf("maximum 'include' depth (100000) exceeded")
+	}
+	st.includeDepth++
+	defer func() { st.includeDepth-- }()
+
 	var templatePath string
 	name := st.evalPrimaryExpressionGroup(node.Name)
 	if !name.IsValid() {
@@ -711,6 +717,11 @@ func (st *Runtime) evalPrimaryExpressionGroup(node Expression) reflect.Value {
 			}
 		} else {
 			length = baseExpression.Len()
+		}
+
+		// validate bounds so an out-of-range slice yields a template error instead of a runtime panic
+		if index < 0 || length < index || length > baseExpression.Len() {
+			node.errorf("slice bounds out of range [%d:%d] with length %d", index, length, baseExpression.Len())
 		}
 
 		return baseExpression.Slice(index, length)
@@ -949,7 +960,7 @@ func toFloat(v reflect.Value) float64 {
 	} else if isUint(kind) {
 		return float64(v.Uint())
 	} else if kind == reflect.String {
-		n, e := strconv.ParseFloat(v.String(), 0)
+		n, e := strconv.ParseFloat(v.String(), 64)
 		if e != nil {
 			panic(e)
 		}
@@ -991,6 +1002,9 @@ func (st *Runtime) evalMultiplicativeExpression(node *MultiplicativeExprNode) re
 			node.Left.errorf("a non numeric value in multiplicative expression")
 		}
 	case itemDiv:
+		if right.IsZero() {
+			node.Left.errorf("division by zero")
+		}
 		if isInt(kind) {
 			if needFloatPromotion {
 				left = reflect.ValueOf(float64(left.Int()) / right.Float())
@@ -1009,12 +1023,25 @@ func (st *Runtime) evalMultiplicativeExpression(node *MultiplicativeExprNode) re
 			node.Left.errorf("a non numeric value in multiplicative expression")
 		}
 	case itemMod:
+		// the divisor is truncated to an integer, so a non-zero fraction is a zero divisor too
 		if isInt(kind) {
-			left = reflect.ValueOf(left.Int() % toInt(right))
+			divisor := toInt(right)
+			if divisor == 0 {
+				node.Left.errorf("modulo by zero")
+			}
+			left = reflect.ValueOf(left.Int() % divisor)
 		} else if isFloat(kind) {
-			left = reflect.ValueOf(int64(left.Float()) % toInt(right))
+			divisor := toInt(right)
+			if divisor == 0 {
+				node.Left.errorf("modulo by zero")
+			}
+			left = reflect.ValueOf(int64(left.Float()) % divisor)
 		} else if isUint(kind) {
-			left = reflect.ValueOf(left.Uint() % toUint(right))
+			divisor := toUint(right)
+			if divisor == 0 {
+				node.Left.errorf("modulo by zero")
+			}
+			left = reflect.ValueOf(left.Uint() % divisor)
 		} else {
 			node.Left.errorf("a non numeric value in multiplicative expression")
 		}
@@ -1634,8 +1661,10 @@ func resolveIndex(v, index reflect.Value, indexAsStr string) (reflect.Value, err
 			}
 			cachedStructsMutex.Unlock()
 		}
+
 		if id, ok := cache[key]; ok {
-			return v.FieldByIndex(id), nil
+			field := v.FieldByIndex(id)
+			return indirectEface(field), nil
 		}
 
 		// Slow path: use reflect directly
@@ -1706,6 +1735,10 @@ func buildCache(typ reflect.Type, cache map[string][]int, parent []int) {
 		index[len(parent)] = i
 
 		field := typ.Field(i)
+		if field.PkgPath != "" {
+			// field is unexported, skip
+			continue
+		}
 		if field.Anonymous {
 			typ := field.Type
 			if typ.Kind() == reflect.Struct {

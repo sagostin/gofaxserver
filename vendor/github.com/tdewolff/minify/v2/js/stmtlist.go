@@ -7,6 +7,35 @@ import (
 func optimizeStmt(i js.IStmt) js.IStmt {
 	// convert if/else into expression statement, and optimize blocks
 	if ifStmt, ok := i.(*js.IfStmt); ok {
+		if truthy, ok := isTruthy(ifStmt.Cond); ok && truthy {
+			if hasSideEffects(ifStmt.Cond) {
+				ifStmt.Else = nil
+				return i // TODO: remove if and return StmtList(Cond, Body)
+			}
+			return optimizeStmt(ifStmt.Body)
+		} else if ok {
+			// falsy
+			if isEmptyStmt(ifStmt.Else) {
+				if hasSideEffects(ifStmt.Cond) {
+					return &js.ExprStmt{Value: ifStmt.Cond}
+				}
+				return &js.EmptyStmt{}
+			} else if hasSideEffects(ifStmt.Cond) {
+				if unaryExpr, ok := ifStmt.Cond.(*js.UnaryExpr); ok && unaryExpr.Op == js.NotToken {
+					ifStmt.Cond = unaryExpr.X
+				} else {
+					ifStmt.Cond = &js.UnaryExpr{js.NotToken, ifStmt.Cond}
+				}
+				ifStmt.Body, ifStmt.Else = ifStmt.Else, nil
+				return i // TODO: remove if and return StmtList(Cond, Body)
+			}
+			return optimizeStmt(ifStmt.Else)
+		}
+
+		ifStmt.Body = optimizeStmt(ifStmt.Body)
+		if ifStmt.Else != nil {
+			ifStmt.Else = optimizeStmt(ifStmt.Else)
+		}
 		hasIf := !isEmptyStmt(ifStmt.Body)
 		hasElse := !isEmptyStmt(ifStmt.Else)
 		if unaryExpr, ok := ifStmt.Cond.(*js.UnaryExpr); ok && unaryExpr.Op == js.NotToken && hasElse {
@@ -15,9 +44,11 @@ func optimizeStmt(i js.IStmt) js.IStmt {
 			hasIf, hasElse = hasElse, hasIf
 		}
 		if !hasIf && !hasElse {
-			return &js.ExprStmt{Value: ifStmt.Cond}
+			if hasSideEffects(ifStmt.Cond) {
+				return &js.ExprStmt{Value: ifStmt.Cond}
+			}
+			return &js.EmptyStmt{}
 		} else if hasIf && !hasElse {
-			ifStmt.Body = optimizeStmt(ifStmt.Body)
 			if X, isExprBody := ifStmt.Body.(*js.ExprStmt); isExprBody {
 				if unaryExpr, ok := ifStmt.Cond.(*js.UnaryExpr); ok && unaryExpr.Op == js.NotToken {
 					left := groupExpr(unaryExpr.X, binaryLeftPrecMap[js.OrToken])
@@ -35,15 +66,12 @@ func optimizeStmt(i js.IStmt) js.IStmt {
 				return ifStmt
 			}
 		} else if !hasIf && hasElse {
-			ifStmt.Else = optimizeStmt(ifStmt.Else)
 			if X, isExprElse := ifStmt.Else.(*js.ExprStmt); isExprElse {
 				left := groupExpr(ifStmt.Cond, binaryLeftPrecMap[js.OrToken])
 				right := groupExpr(X.Value, binaryRightPrecMap[js.OrToken])
 				return &js.ExprStmt{&js.BinaryExpr{js.OrToken, left, right}}
 			}
 		} else if hasIf && hasElse {
-			ifStmt.Body = optimizeStmt(ifStmt.Body)
-			ifStmt.Else = optimizeStmt(ifStmt.Else)
 			XExpr, isExprBody := ifStmt.Body.(*js.ExprStmt)
 			YExpr, isExprElse := ifStmt.Else.(*js.ExprStmt)
 			if isExprBody && isExprElse {
@@ -117,7 +145,9 @@ func optimizeStmt(i js.IStmt) js.IStmt {
 				// remove let or const declaration in otherwise empty scope, but keep assignments
 				exprs := []js.IExpr{}
 				for _, item := range varDecl.List {
-					if item.Default != nil && hasSideEffects(item.Default) {
+					if bindingUsed(item.Binding) {
+						return blockStmt
+					} else if item.Default != nil && hasSideEffects(item.Default) {
 						exprs = append(exprs, item.Default)
 					}
 				}
@@ -145,7 +175,7 @@ func optimizeStmtList(list []js.IStmt, blockType blockType) []js.IStmt {
 	j := 0                           // write index
 	for i := 0; i < len(list); i++ { // read index
 		if ifStmt, ok := list[i].(*js.IfStmt); ok && !isEmptyStmt(ifStmt.Else) {
-			// if(!a)b;else c  =>  if(a)c; else b
+			// if(a)return b;else c  =>  if(a)b; c
 			if unary, ok := ifStmt.Cond.(*js.UnaryExpr); ok && unary.Op == js.NotToken && isFlowStmt(lastStmt(ifStmt.Else)) {
 				ifStmt.Cond = unary.X
 				ifStmt.Body, ifStmt.Else = ifStmt.Else, ifStmt.Body
@@ -165,20 +195,12 @@ func optimizeStmtList(list []js.IStmt, blockType blockType) []js.IStmt {
 		list[i] = optimizeStmt(list[i])
 
 		if _, ok := list[i].(*js.EmptyStmt); ok {
-			k := i + 1
-			for ; k < len(list); k++ {
-				if _, ok := list[k].(*js.EmptyStmt); !ok {
-					break
-				}
-			}
-			list = append(list[:i], list[k:]...)
-			i--
 			continue
 		}
 
-		if 0 < i {
+		if 0 < j {
 			// merge expression statements with expression, return, and throw statements
-			if left, ok := list[i-1].(*js.ExprStmt); ok {
+			if left, ok := list[j-1].(*js.ExprStmt); ok {
 				if right, ok := list[i].(*js.ExprStmt); ok {
 					right.Value = commaExpr(left.Value, right.Value)
 					j--
@@ -190,11 +212,15 @@ func optimizeStmtList(list []js.IStmt, blockType blockType) []js.IStmt {
 					j--
 				} else if forStmt, ok := list[i].(*js.ForStmt); ok {
 					// TODO: only merge lhs expression that don't have 'in' or 'of' keywords (slow to check?)
-					if varDecl, ok := forStmt.Init.(*js.VarDecl); ok {
-						if len(varDecl.List) == 0 || forStmt.Init == nil {
-							forStmt.Init = left.Value
-							j--
-						} else if mergeVarDeclExprStmt(varDecl, left, true) {
+					if forStmt.Init == nil {
+						forStmt.Init = left.Value
+						j--
+					} else if decl, ok := forStmt.Init.(*js.VarDecl); ok && len(decl.List) == 0 {
+						forStmt.Init = left.Value
+						j--
+					} else if ok && (decl.TokenType == js.VarToken || decl.TokenType == js.ErrorToken) {
+						// this is the second VarDecl, so we are hoisting var declarations, which means the forInit variables are already in 'left'
+						if merge := mergeVarDeclExprStmt(decl, left, true); merge {
 							j--
 						}
 					}
@@ -223,7 +249,7 @@ func optimizeStmtList(list []js.IStmt, blockType blockType) []js.IStmt {
 						j--
 					}
 				}
-			} else if left, ok := list[i-1].(*js.VarDecl); ok {
+			} else if left, ok := list[j-1].(*js.VarDecl); ok {
 				if right, ok := list[i].(*js.VarDecl); ok && left.TokenType == right.TokenType {
 					// merge const and let declarations, or non-hoisted var declarations
 					right.List = append(left.List, right.List...)
@@ -241,7 +267,7 @@ func optimizeStmtList(list []js.IStmt, blockType blockType) []js.IStmt {
 					if exprStmt, ok := list[i].(*js.ExprStmt); ok {
 						// pull in assignments to variables into the declaration, e.g. var a;a=5  =>  var a=5
 						if merge := mergeVarDeclExprStmt(left, exprStmt, false); merge {
-							list[i] = list[i-1]
+							list[i] = list[j-1]
 							j--
 						}
 					} else if forStmt, ok := list[i].(*js.ForStmt); ok {

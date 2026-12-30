@@ -6,6 +6,7 @@ import (
 
 	"github.com/gomarkdown/markdown/ast"
 	"github.com/gomarkdown/markdown/html"
+	"github.com/gomarkdown/markdown/internal/render"
 	"github.com/gomarkdown/markdown/parser"
 )
 
@@ -41,11 +42,11 @@ type Renderer interface {
 	RenderFooter(w io.Writer, ast ast.Node)
 }
 
-// Parse parsers a markdown document using provided parser. If parser is nil,
-// we use parser configured with parser.CommonExtensions.
+// Parse parses a markdown document using provided parser. If parser is nil,
+// we use a parser configured with parser.CommonExtensions.
 //
-// It returns AST (abstract syntax tree) that can be converted to another
-// format using Render function.
+// It returns an AST (abstract syntax tree) that can be converted to another
+// format using Render.
 func Parse(markdown []byte, p *parser.Parser) ast.Node {
 	if p == nil {
 		p = parser.New()
@@ -57,34 +58,45 @@ func Parse(markdown []byte, p *parser.Parser) ast.Node {
 //
 // To convert to HTML, pass html.Renderer
 func Render(doc ast.Node, renderer Renderer) []byte {
+	return renderSized(doc, renderer, 0)
+}
+
+// renderSized is Render with the output buffer sized to sizeHint up front.
+func renderSized(doc ast.Node, renderer Renderer, sizeHint int) []byte {
 	var buf bytes.Buffer
+	buf.Grow(sizeHint)
 	renderer.RenderHeader(&buf, doc)
-	ast.WalkFunc(doc, func(node ast.Node, entering bool) ast.WalkStatus {
-		return renderer.RenderNode(&buf, node, entering)
-	})
+	render.Tree(&buf, doc, renderer.RenderNode)
 	renderer.RenderFooter(&buf, doc)
 	return buf.Bytes()
 }
 
 // ToHTML converts markdownDoc to HTML.
 //
-// You can optionally pass a parser and renderer. This allows to customize
-// a parser, use a customized html render or use completely custom renderer.
+// You can optionally pass a parser and renderer. This allows customizing
+// a parser, using a customized HTML renderer, or using a completely custom renderer.
 //
-// If you pass nil for both, we use parser configured with parser.CommonExtensions
-// and html.Renderer configured with html.CommonFlags.
+// If you pass nil for both, we use a parser configured with parser.CommonExtensions
+// and an html.Renderer configured with html.CommonFlags.
+// With parser.CommonMark set and a nil renderer, rendering instead uses
+// html.UseXHTML without smart punctuation to match the CommonMark examples.
 func ToHTML(markdown []byte, p *parser.Parser, renderer Renderer) []byte {
 	doc := Parse(markdown, p)
 	if renderer == nil {
 		opts := html.RendererOptions{
 			Flags: html.CommonFlags,
 		}
+		if root, ok := doc.(*ast.Document); ok && root.CommonMark {
+			opts.Flags = html.UseXHTML
+		}
 		renderer = html.NewRenderer(opts)
 	}
-	return Render(doc, renderer)
+	// HTML is typically 1.2-1.5 times the size of its markdown source, so
+	// most documents fit without growing the buffer.
+	return renderSized(doc, renderer, len(markdown)+len(markdown)/2)
 }
 
 // NormalizeNewlines converts Windows and Mac newlines to Unix newlines.
 // The parser only supports Unix newlines. If your markdown content
-// might contain Windows or Mac newlines, use this function to convert to Unix newlines
+// might contain Windows or Mac newlines, use this function to convert to Unix newlines.
 var NormalizeNewlines = parser.NormalizeNewlines

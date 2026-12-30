@@ -59,7 +59,7 @@ The portal is deployed the same way on top of either path
 - **Docker Engine 24+** with the Compose plugin
 - Path B only: **SignalWire personal access token** — required to install the
   FreeSWITCH packages ([how to create one](https://developer.signalwire.com/freeswitch/FreeSWITCH-Explained/Installation/how-to-create-a-personal-access-token))
-- Path B bare-metal gofaxserver only: Go 1.22+ (build), ImageMagick 7+ and
+- Path B bare-metal gofaxserver only: Go 1.26+ (build), ImageMagick 7+ and
   Ghostscript (PDF→TIFF conversion)
 
 ### Hardware (per node)

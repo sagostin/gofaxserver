@@ -1,8 +1,10 @@
-# Minify <a name="minify"></a> [![API reference](https://img.shields.io/badge/godoc-reference-5272B4)](https://pkg.go.dev/github.com/tdewolff/minify/v2?tab=doc) [![Go Report Card](https://goreportcard.com/badge/github.com/tdewolff/minify)](https://goreportcard.com/report/github.com/tdewolff/minify) [![codecov](https://codecov.io/gh/tdewolff/minify/branch/master/graph/badge.svg?token=Cr7r2EKPj2)](https://codecov.io/gh/tdewolff/minify) [![Donate](https://img.shields.io/badge/patreon-donate-DFB317)](https://www.patreon.com/tdewolff)
+# Minify <a name="minify"></a> [![API reference](https://img.shields.io/badge/godoc-reference-5272B4)](https://pkg.go.dev/github.com/tdewolff/minify/v2?tab=doc) [![Go Report Card](https://goreportcard.com/badge/github.com/tdewolff/minify)](https://goreportcard.com/report/github.com/tdewolff/minify) [![codecov](https://codecov.io/gh/tdewolff/minify/branch/master/graph/badge.svg?token=Cr7r2EKPj2)](https://codecov.io/gh/tdewolff/minify)
 
 **[Online demo](https://go.tacodewolff.nl/minify)** if you need to minify files *now*.
 
 **[Binaries](https://github.com/tdewolff/minify/releases) of CLI for various platforms.** See [CLI](https://github.com/tdewolff/minify/tree/master/cmd/minify) for more installation instructions.
+
+**[Windows binary from scoop](https://scoop.sh/#/apps?q=minify)** install with `scoop install main/minify`
 
 **[Python bindings](https://pypi.org/project/tdewolff-minify/)** install with `pip install tdewolff-minify`
 
@@ -19,10 +21,13 @@ Minify is a minifier package written in [Go][1]. It provides HTML5, CSS3, JS, JS
 The core functionality associates mimetypes with minification functions, allowing embedded resources (like CSS or JS within HTML files) to be minified as well. Users can add new implementations that are triggered based on a mimetype (or pattern), or redirect to an external command (like ClosureCompiler, UglifyCSS, ...).
 
 ### Sponsors
-
+#### SiteGround
 [![SiteGround](https://www.siteground.com/img/downloads/siteground-logo-black-transparent-vector.svg)](https://www.siteground.com/)
 
-Please see https://www.patreon.com/tdewolff for ways to contribute, otherwise please contact me directly!
+Thank you SiteGround for having sponsored this project for many years! Their contribution is invaluable for code maintenance and improvements. If you are in need of professional web hosting, I can highly recommend their products.
+
+#### Requesting sponsors
+I'm actively looking for support in the form of donations or sponsorships to keep developing this library and highly appreciate any gesture. Please see the Sponsors button in GitHub for ways to contribute, or contact me directly.
 
 #### Table of Contents
 
@@ -254,12 +259,12 @@ There are a couple of comparison tables online, such as [CSS Minifier Comparison
 
 Options:
 
-- `KeepCSS2` prohibits using CSS3 syntax (such as exponents in numbers, or `rgba(` &#8594; `rgb(`), might be incomplete
 - `Precision` number of significant digits to preserve for numbers, `0` means no trimming
+- `Version` CSS version to use for output, `0` is the latest
 
 ## JS
 
-The JS minifier typically shaves off about 35% -- 65% of filesize depening on the file, which is a compression close to many other minifiers. Common speeds of PHP and JS implementations are about 100-300kB/s (see [Uglify2](http://lisperator.net/uglifyjs/), [Adventures in PHP web asset minimization](https://www.happyassassin.net/2014/12/29/adventures-in-php-web-asset-minimization/)). This implementation is orders of magnitude faster at around ~25MB/s.
+The JS minifier typically shaves off about 35% -- 65% of filesize depending on the file, which is a compression close to many other minifiers. Common speeds of PHP and JS implementations are about 100-300kB/s (see [Uglify2](http://lisperator.net/uglifyjs/), [Adventures in PHP web asset minimization](https://www.happyassassin.net/2014/12/29/adventures-in-php-web-asset-minimization/)). This implementation is orders of magnitude faster at around ~25MB/s.
 
 The following features are implemented:
 
@@ -341,12 +346,10 @@ The SVG minifier uses these minifications:
 - shorten `path` data
 - use relative or absolute positions in path data whichever is shorter
 
-TODO:
-- convert attributes to style attribute whenever shorter
-- merge path data? (same style and no intersection -- the latter is difficult)
-
 Options:
 
+- `KeepComments` preserve comments
+- `KeepNamespaces` a list of XML namespace prefixes to preserve, default is `[]string{"xlink"}`
 - `Precision` number of significant digits to preserve for numbers, `0` means no trimming
 
 ## XML
@@ -380,6 +383,24 @@ m.AddFunc("image/svg+xml", svg.Minify)
 m.AddFuncRegexp(regexp.MustCompile("^(application|text)/(x-)?(java|ecma)script$"), js.Minify)
 m.AddFuncRegexp(regexp.MustCompile("[/+]json$"), json.Minify)
 m.AddFuncRegexp(regexp.MustCompile("[/+]xml$"), xml.Minify)
+
+m.AddFunc("importmap", json.Minify)
+m.AddFunc("speculationrules", json.Minify)
+
+aspMinifier := &html.Minifier{}
+aspMinifier.TemplateDelims = [2]string{"<%", "%>"}
+m.Add("text/asp", aspMinifier)
+m.Add("text/x-ejs-template", aspMinifier)
+
+phpMinifier := &html.Minifier{}
+phpMinifier.TemplateDelims = [2]string{"<?", "?>"} // also handles <?php
+m.Add("application/x-httpd-php", phpMinifier)
+
+tmplMinifier := &html.Minifier{}
+tmplMinifier.TemplateDelims = [2]string{"{{", "}}"}
+m.Add("text/x-go-template", tmplMinifier)
+m.Add("text/x-mustache-template", tmplMinifier)
+m.Add("text/x-handlebars-template", tmplMinifier)
 ```
 
 You can set options to several minifiers.
@@ -513,6 +534,24 @@ func main() {
 	m.AddFuncRegexp(regexp.MustCompile("[/+]json$"), json.Minify)
 	m.AddFuncRegexp(regexp.MustCompile("[/+]xml$"), xml.Minify)
 
+    m.AddFunc("importmap", json.Minify)
+    m.AddFunc("speculationrules", json.Minify)
+
+    aspMinifier := &html.Minifier{}
+    aspMinifier.TemplateDelims = [2]string{"<%", "%>"}
+    m.Add("text/asp", aspMinifier)
+    m.Add("text/x-ejs-template", aspMinifier)
+
+    phpMinifier := &html.Minifier{}
+    phpMinifier.TemplateDelims = [2]string{"<?", "?>"} // also handles <?php
+    m.Add("application/x-httpd-php", phpMinifier)
+
+    tmplMinifier := &html.Minifier{}
+    tmplMinifier.TemplateDelims = [2]string{"{{", "}}"}
+    m.Add("text/x-go-template", tmplMinifier)
+    m.Add("text/x-mustache-template", tmplMinifier)
+    m.Add("text/x-handlebars-template", tmplMinifier)
+
 	if err := m.Minify("text/html", os.Stdout, os.Stdin); err != nil {
 		panic(err)
 	}
@@ -602,6 +641,24 @@ func main() {
 	m.AddFuncRegexp(regexp.MustCompile("^(application|text)/(x-)?(java|ecma)script$"), js.Minify)
 	m.AddFuncRegexp(regexp.MustCompile("[/+]json$"), json.Minify)
 	m.AddFuncRegexp(regexp.MustCompile("[/+]xml$"), xml.Minify)
+
+    m.AddFunc("importmap", json.Minify)
+    m.AddFunc("speculationrules", json.Minify)
+
+    aspMinifier := &html.Minifier{}
+    aspMinifier.TemplateDelims = [2]string{"<%", "%>"}
+    m.Add("text/asp", aspMinifier)
+    m.Add("text/x-ejs-template", aspMinifier)
+
+    phpMinifier := &html.Minifier{}
+    phpMinifier.TemplateDelims = [2]string{"<?", "?>"} // also handles <?php
+    m.Add("application/x-httpd-php", phpMinifier)
+
+    tmplMinifier := &html.Minifier{}
+    tmplMinifier.TemplateDelims = [2]string{"{{", "}}"}
+    m.Add("text/x-go-template", tmplMinifier)
+    m.Add("text/x-mustache-template", tmplMinifier)
+    m.Add("text/x-handlebars-template", tmplMinifier)
 
 	fs := http.FileServer(http.Dir("www/"))
 	http.Handle("/", m.MiddlewareWithError(fs))
@@ -701,7 +758,7 @@ func compileTemplates(filenames ...string) (*template.Template, error) {
 			tmpl = tmpl.New(name)
 		}
 
-		b, err := ioutil.ReadFile(filename)
+		b, err := os.ReadFile(filename)
 		if err != nil {
 			return nil, err
 		}
@@ -731,6 +788,6 @@ A typical example is HTML. Whitespace is significant in HTML, meaning that space
 Another example is JavaScript. Single or double quoted string literals may not contain newline characters but instead need to escape them as `\n`. These are two bytes instead of a single newline byte. Using template literals it is allowed to have literal newline characters and we can use that fact to shave-off one byte! The result is that the minified output contains newlines instead of escaped newline characters, which makes the final file size smaller. Of course, changing from single or double quotes to template literals depends on other factors as well, and this minifier makes a calculation whether the template literal results in a shorter file size or not before converting a string literal.
 
 ## License
-Released under the [MIT license](LICENSE.md).
+Released under the [MIT license](LICENSE).
 
 [1]: http://golang.org/ "Go Language"
