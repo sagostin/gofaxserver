@@ -1,0 +1,46 @@
+# Weekly dependency update PRs. Security fixes arrive as separate PRs, once
+# Dependabot security updates are enabled in the repository settings.
+#
+# FreeSWITCH, sofia-sip, spandsp and ImageMagick are built from source, so
+# Dependabot can't see them. cve-check.yml covers all of those but ImageMagick.
+version: 2
+updates:
+  - package-ecosystem: gomod
+    directories: ["/", "/portal"]
+    schedule: { interval: weekly }
+    cooldown: { default-days: 7 } # skip releases too new to be trusted
+    groups:
+      go-minor:
+        update-types: [minor, patch]
+
+  - package-ecosystem: npm
+    directory: /portal/frontend
+    schedule: { interval: weekly }
+    cooldown: { default-days: 7 }
+    groups:
+      npm-minor:
+        update-types: [minor, patch]
+      vite: # the plugin has to match Vite's major version
+        patterns: ["vite", "@vitejs/*"]
+        update-types: [major]
+
+  # The FreeSWITCH and packaging images only use Debian codename tags, which
+  # have no version to update.
+  - package-ecosystem: docker
+    directories: ["/", "/portal"]
+    schedule: { interval: weekly }
+    cooldown: { default-days: 7 }
+
+  - package-ecosystem: docker-compose
+    directories: ["/", "/portal"]
+    schedule: { interval: weekly }
+    cooldown: { default-days: 7 }
+    ignore:
+      - dependency-name: "gofax*" # built locally
+      - dependency-name: postgres # a new major needs a database migration
+        update-types: ["version-update:semver-major"]
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule: { interval: weekly }
+    cooldown: { default-days: 7 }
