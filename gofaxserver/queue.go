@@ -1021,6 +1021,16 @@ func (q *Queue) processFax(f *FaxJob) {
 			break
 		}
 
+		// A failure while shutting down says nothing about the endpoint. Keep
+		// the file, so the next start picks this fax up again.
+		if q.server.stopping.Load() && isReceivedFax(f) {
+			logAttempt(logrus.WarnLevel, "shutting down; leaving received fax for recovery at next start", map[string]interface{}{
+				"uuid": f.UUID.String(), "priority": prio,
+			})
+			complete("shutdown")
+			return
+		}
+
 		logAttempt(logrus.WarnLevel, "priority level exhausted; escalating", map[string]interface{}{
 			"uuid": f.UUID.String(), "priority": prio, "endpoints": len(group),
 		})
@@ -1032,6 +1042,12 @@ func (q *Queue) processFax(f *FaxJob) {
 
 	// ----------------- Build first-page preview & notify destinations
 	defer func(path string) {
+		if f.Recovered {
+			_ = os.Remove(recoveryMarker(path))
+		}
+		if isReceivedFax(f) && (!f.NotifyOnly || f.Recovered) {
+			go forgetSent(f.UUID)
+		}
 		// IsNotExist is tolerated: bridged (notify-only) jobs never produced
 		// a local fax file.
 		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {

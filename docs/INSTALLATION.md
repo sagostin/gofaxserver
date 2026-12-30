@@ -480,12 +480,21 @@ These files contain **sensitive fax content**, so their lifetime is bounded:
 
 - **Completed jobs** delete their files immediately (all directions,
   including notification/report PDFs).
+- **Received faxes interrupted by a restart** are recovered when gofaxserver
+  next starts: any `fax_<uuid>.tiff` with a stored reception and no successful
+  delivery is delivered again, using the current endpoints. A fax that
+  FreeSWITCH finished sending in the meantime is recorded, not re-sent (this
+  needs `mod_db`, loaded by the example config). Each fax is tried on at most
+  three starts. Faxes submitted through the portal or API are not re-sent.
+  Look for `Recovery` in the logs. Draining first is still the clean way to
+  restart: a fax that is still *arriving* cannot be recovered.
 - **Orphans** (crashes, restarts, failed conversions) are removed by a
   built-in **janitor** that sweeps `temp_dir` every 10 minutes and deletes
   gofaxserver-created files (`fax_*`, `temp_*`, `notify_*`, `first_*`) older
   than `faxing.temp_max_age` — default `24h`, accepts `s/m/h/d` suffixes,
   `"0s"` disables. Lower it if your compliance posture requires shorter
-  retention (keep it above your longest plausible job, e.g. retries).
+  retention (keep it above your longest plausible job, e.g. retries). It also
+  limits how long an undelivered fax can wait to be recovered.
 - The directory is created with `0750` permissions where possible.
 
 **Encryption at rest is deliberately not applied** to these temporary files:

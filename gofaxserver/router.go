@@ -53,11 +53,14 @@ func (r *Router) routeFax(fax *FaxJob) {
 	origDst := fax.CalleeNumber
 
 	// Apply dialplan transforms
-	srcNum := r.server.Dialplan().ApplyTransformationRules(fax.CallerIdNumber)
-	dstNum := r.server.Dialplan().ApplyTransformationRules(fax.CalleeNumber)
+	srcNum, dstNum := fax.CallerIdNumber, fax.CalleeNumber
+	if !fax.Recovered {
+		srcNum = r.server.Dialplan().ApplyTransformationRules(srcNum)
+		dstNum = r.server.Dialplan().ApplyTransformationRules(dstNum)
+		fax.Ts = time.Now()
+	}
 	fax.CalleeNumber = dstNum
 	fax.CallerIdNumber = srcNum
-	fax.Ts = time.Now()
 
 	// Resolve tenants / caller ID meta
 	var (
@@ -114,8 +117,10 @@ func (r *Router) routeFax(fax *FaxJob) {
 	// and the async result persistence (storeQueueFaxResult) classifies the
 	// row from Endpoints — the shared pointer races and can stamp an inbound
 	// reception/bridge as "delivery"/"transmission".
-	tick := *fax
-	r.server.Queue.QueueFaxResult <- QueueFaxResult{Job: &tick}
+	if !fax.Recovered { // its reception leg is already stored
+		tick := *fax
+		r.server.Queue.QueueFaxResult <- QueueFaxResult{Job: &tick}
+	}
 
 	// --- Source-type specific short-circuit (e.g., came from a trusted upstream gateway)
 	switch fax.SourceInfo.SourceType {

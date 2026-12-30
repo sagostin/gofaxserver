@@ -95,6 +95,11 @@ type FaxJob struct {
 	// (failed with >=1 page transferred) are NOT notify-only: endpoints
 	// receive the partial content while the job stays marked failed.
 	NotifyOnly bool `json:"notify_only,omitempty"`
+
+	// Recovered marks a received fax put back on the queue at startup (see
+	// recovery.go). Its reception leg is already stored and its numbers are
+	// already transformed.
+	Recovered bool `json:"recovered,omitempty"`
 }
 
 type FaxSourceInfo struct {
