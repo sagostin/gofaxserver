@@ -1,13 +1,10 @@
 module gofaxserver
 
-go 1.22
-
-toolchain go1.23.2
+go 1.25
 
 require (
 	github.com/fiorix/go-eventsocket v0.0.0-20240904143901-40effc2c18a7
 	github.com/go-pdf/fpdf v0.9.0
-	github.com/gonicus/gofaxip v0.0.0-20240726092636-59a90a744c57
 	github.com/google/uuid v1.6.0
 	github.com/kataras/iris/v12 v12.2.11
 	github.com/sirupsen/logrus v1.9.3
@@ -41,7 +38,7 @@ require (
 	github.com/kataras/pio v0.0.13 // indirect
 	github.com/kataras/sitemap v0.0.6 // indirect
 	github.com/kataras/tunnel v0.0.4 // indirect
-	github.com/klauspost/compress v1.17.7 // indirect
+	github.com/klauspost/compress v1.20.2 // indirect
 	github.com/kr/text v0.2.0 // indirect
 	github.com/mailgun/raymond/v2 v2.0.48 // indirect
 	github.com/mailru/easyjson v0.7.7 // indirect

@@ -43,9 +43,6 @@ github.com/gomarkdown/markdown
 github.com/gomarkdown/markdown/ast
 github.com/gomarkdown/markdown/html
 github.com/gomarkdown/markdown/parser
-# github.com/gonicus/gofaxip v0.0.0-20240726092636-59a90a744c57
-## explicit; go 1.15
-github.com/gonicus/gofaxip/gofaxlib/logger
 # github.com/google/uuid v1.6.0
 ## explicit
 github.com/google/uuid
@@ -140,11 +137,13 @@ github.com/kataras/sitemap
 # github.com/kataras/tunnel v0.0.4
 ## explicit; go 1.18
 github.com/kataras/tunnel
-# github.com/klauspost/compress v1.17.7
-## explicit; go 1.20
+# github.com/klauspost/compress v1.20.2
+## explicit; go 1.25
 github.com/klauspost/compress/flate
 github.com/klauspost/compress/gzip
+github.com/klauspost/compress/internal/le
 github.com/klauspost/compress/internal/race
+github.com/klauspost/compress/internal/regmask
 github.com/klauspost/compress/s2
 # github.com/kr/text v0.2.0
 ## explicit
