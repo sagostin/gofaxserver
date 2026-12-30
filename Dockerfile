@@ -47,17 +47,17 @@ RUN apt-get update && apt-get install -y \
 # Create a non-root user
 RUN adduser --disabled-password --gecos "" appuser
 
-# Download and build ImageMagick 7 from source (7.1.1-44, matching the
-# known-good bare-metal installs).
+# Download and build ImageMagick 7 from source (Debian 12 only packages
+# version 6). No automated check covers this version: bump it by hand.
 WORKDIR /tmp
-RUN wget https://github.com/ImageMagick/ImageMagick/archive/refs/tags/7.1.1-44.tar.gz && \
-    tar xzf 7.1.1-44.tar.gz && \
-    cd ImageMagick-7.1.1-44 && \
+RUN wget https://github.com/ImageMagick/ImageMagick/archive/refs/tags/7.1.2-39.tar.gz && \
+    tar xzf 7.1.2-39.tar.gz && \
+    cd ImageMagick-7.1.2-39 && \
     ./configure --prefix=/usr/local --with-bzlib=yes --with-fontconfig=yes --with-freetype=yes --with-gslib=yes --with-gvc=yes --with-jpeg=yes --with-jp2=yes --with-png=yes --with-tiff=yes --with-xml=yes --with-gs-font-dir=/usr/share/fonts --disable-static && \
     make -j$(nproc) && \
     make install && \
     ldconfig /usr/local/lib && \
-    cd / && rm -rf /tmp/ImageMagick-7.1.1-44*
+    cd / && rm -rf /tmp/ImageMagick-7.1.2-39*
 
 # Fail the image build if the TIFF/PDF delegates were not picked up — better
 # to break the build than to ship a container that can't convert faxes.
