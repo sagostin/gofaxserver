@@ -672,6 +672,9 @@ func (t *eventClient) start() {
 	for _, i := range t.faxjob.Endpoints {
 		gateways = append(gateways, strings.Split(i.Endpoint, ":")[0])
 	}
+	if isReceivedFax(t.faxjob) {
+		dsVariablesMap["api_on_fax_success"] = recordSentHook(t.faxjob.UUID, gateways)
+	}
 
 	var dsGateways = endpointGatewayDialstringOutboundTagged(gateways, t.faxjob.CalleeNumber)
 
@@ -752,9 +755,13 @@ func (t *eventClient) start() {
 	es := gofaxlib.NewEventStream(t.conn)
 	var pages uint
 
-	// Listen for system signals to be able to kill the channel
+	// Listen for system signals to be able to kill the channel. A received
+	// fax is left to finish in FreeSWITCH instead: recovery.go picks up its
+	// result at the next start.
 	sigchan := make(chan os.Signal, 1)
-	signal.Notify(sigchan, syscall.SIGTERM, syscall.SIGINT)
+	if !isReceivedFax(t.faxjob) {
+		signal.Notify(sigchan, syscall.SIGTERM, syscall.SIGINT)
+	}
 
 	for {
 		select {

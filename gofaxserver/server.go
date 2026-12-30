@@ -68,6 +68,9 @@ type Server struct {
 	// Drain gates new calls during maintenance while letting in-flight calls
 	// complete. See drain.go.
 	Drain *DrainState `json:"drain,omitempty"`
+	// stopping is set once a shutdown signal arrives. Unfinished received
+	// faxes are then left for the next start. See recovery.go.
+	stopping atomic.Bool
 	// IPSentry is the SIP brute-force sentry (dynamic IP banning). Nil when
 	// disabled via the security config section.
 	IPSentry *IPSentry `json:"ip_sentry,omitempty"`
@@ -139,6 +142,12 @@ func (s *Server) Start() {
 	// Shut down receiving lines when killed
 	sigchan := make(chan os.Signal, 1)
 	signal.Notify(sigchan, syscall.SIGTERM, syscall.SIGINT)
+	stopchan := make(chan os.Signal, 1)
+	signal.Notify(stopchan, syscall.SIGTERM, syscall.SIGINT)
+	go func() {
+		<-stopchan
+		s.stopping.Store(true)
+	}()
 
 	db, err := gorm.Open(postgres.Open(getPostgresDSN()), &gorm.Config{})
 	if err != nil {
@@ -306,6 +315,10 @@ func (s *Server) Start() {
 		logrus.InfoLevel,
 		nil,
 	))
+
+	// re-queue faxes the previous run received but never delivered. Must be
+	// listed before the event socket starts (see recovery.go).
+	s.recoverFaxes(s.findStrandedFaxes())
 
 	// start freeswitch inbound event socket server
 	fsSocket := NewEventSocketServer(s)
